@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
 
 
 def ha_season_for_datetime(value: datetime) -> str:
@@ -25,19 +24,3 @@ def ha_season_for_datetime(value: datetime) -> str:
     if month in (12, 1, 2):
         return "winter"
     return ""
-
-
-def normalize_ha_season(value: Any) -> str:
-    raw = str(value or "").strip().lower()
-    aliases = {
-        "春": "spring",
-        "春季": "spring",
-        "夏": "summer",
-        "夏季": "summer",
-        "秋": "autumn",
-        "秋季": "autumn",
-        "fall": "autumn",
-        "冬": "winter",
-        "冬季": "winter",
-    }
-    return aliases.get(raw, raw)

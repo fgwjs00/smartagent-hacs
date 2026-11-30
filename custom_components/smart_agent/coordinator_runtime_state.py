@@ -335,7 +335,6 @@ def _init_collaborators_and_execution_state(self: Any, cfg: dict[str, Any]) -> N
     self._db: Any = None
     self._backup_manager: Any = None
     self._addon_client: Any = None
-    self._output_ledger_publisher: Any = None
     self._internal_event_bridge: Any = None
     self._pairing_view: Any = None
     self._circadian_engine: Any = None

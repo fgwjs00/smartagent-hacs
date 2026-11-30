@@ -96,22 +96,6 @@ def extract_addon_slug(config_path: str) -> Optional[str]:
     return slug
 
 
-def generate_camera_id(friendly_name: str) -> str:
-    """
-    根据摄像头友好名称生成唯一 ID（cam_xxxxxxxx 格式）。
-
-    使用 MD5 前 8 位，与 Frigate 内置命名风格一致。
-
-    Args:
-        friendly_name: 摄像头中文或英文名称
-
-    Returns:
-        形如 cam_d5fe7a4f 的摄像头 ID。
-    """
-    h = hashlib.md5(friendly_name.encode("utf-8")).hexdigest()[:8]
-    return f"cam_{h}"
-
-
 def _frigate_file_error(operation: str, phase: str, path: str, error: BaseException, *, outcome: str) -> RuntimeError:
     reference = hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
     return RuntimeError(
@@ -261,56 +245,6 @@ def build_camera_config(
             },
         },
     }
-
-
-def add_camera_to_config(
-    config: dict,
-    camera_id: str,
-    camera_config: dict,
-    rtsp_url: str,
-) -> dict:
-    """
-    向 Frigate 配置中添加或更新摄像头。
-
-    同时维护 go2rtc.streams 段（供 WebRTC 预览使用）。
-
-    Args:
-        config: 当前 Frigate 配置字典（会被就地修改）
-        camera_id: 摄像头 ID（cam_xxxxxxxx）
-        camera_config: build_camera_config() 返回的配置块
-        rtsp_url: RTSP 地址（写入 go2rtc.streams）
-
-    Returns:
-        修改后的配置字典。
-    """
-    if "cameras" not in config:
-        config["cameras"] = {}
-    config["cameras"][camera_id] = camera_config
-
-    # 同步更新 go2rtc.streams
-    if "go2rtc" not in config:
-        config["go2rtc"] = {}
-    if "streams" not in config["go2rtc"]:
-        config["go2rtc"]["streams"] = {}
-    config["go2rtc"]["streams"][camera_id] = [rtsp_url]
-
-    return config
-
-
-def remove_camera_from_config(config: dict, camera_id: str) -> dict:
-    """
-    从 Frigate 配置中移除摄像头及其 go2rtc 流定义。
-
-    Args:
-        config: 当前 Frigate 配置字典（会被就地修改）
-        camera_id: 要删除的摄像头 ID
-
-    Returns:
-        修改后的配置字典。
-    """
-    config.get("cameras", {}).pop(camera_id, None)
-    config.get("go2rtc", {}).get("streams", {}).pop(camera_id, None)
-    return config
 
 
 class FrigateConfigInvalidData(ValueError):

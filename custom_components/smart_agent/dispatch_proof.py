@@ -13,18 +13,9 @@ from typing import Any, Callable, Iterable
 
 PROOF_VERSION = 3
 PROOF_PURPOSE = "ha_execute_dispatch"
-FIELD_CANARY_PROOF_VERSION = 2
-FIELD_CANARY_PROOF_PURPOSE = "ha_execute_dispatch_field_canary"
-FIELD_CANARY_PROOF_AUTHORITY = "field_canary_gateway_decision"
-FIELD_DISPATCH_PERMIT_SCHEMA_VERSION = (
-    "smartagent.field_canary_promotion_grant_dispatch_permit.v0.1"
-)
 PROOF_MAX_TTL_SECONDS = 30
 PROOF_CLOCK_SKEW_SECONDS = 5
 _KEY_DERIVATION_CONTEXT = b"smartagent/ha-dispatch-proof/v3/dedicated-keyring"
-_FIELD_CANARY_KEY_DERIVATION_CONTEXT = (
-    b"smartagent/ha-dispatch-proof/v2/field-canary"
-)
 _TRANSPORT_FIELDS = frozenset({"_smartagent_transport", "_smartagent_dispatch_proof"})
 _RUNTIME_KEY = "smart_agent_dispatch_proof_runtime"
 _STORE_VERSION = 1
@@ -51,16 +42,6 @@ _STANDARD_EXPECTED_KEYS = frozenset(
         "signature",
     }
 )
-_V2_EXPECTED_KEYS = frozenset(
-    {
-        *_STANDARD_EXPECTED_KEYS,
-        "field_dispatch_permit_schema_version",
-        "field_dispatch_permit_id",
-        "field_dispatch_permit_digest",
-        "field_dispatch_permit_exp",
-    }
-)
-_FIELD_PERMIT_ID = re.compile(r"^fcdpmt_[0-9a-f]{32}$")
 
 
 class DispatchProofError(ValueError):
@@ -101,13 +82,9 @@ def _derived_key(secret: str, *, version: int = PROOF_VERSION) -> bytes:
     raw = str(secret or "").encode("utf-8")
     if len(raw) < 16:
         raise DispatchProofError("dispatch_proof_secret_unavailable")
-    if version == PROOF_VERSION:
-        context = _KEY_DERIVATION_CONTEXT
-    elif version == FIELD_CANARY_PROOF_VERSION:
-        context = _FIELD_CANARY_KEY_DERIVATION_CONTEXT
-    else:
+    if version != PROOF_VERSION:
         raise DispatchProofError("dispatch_proof_version_invalid")
-    return hmac.new(raw, context, hashlib.sha256).digest()
+    return hmac.new(raw, _KEY_DERIVATION_CONTEXT, hashlib.sha256).digest()
 
 
 def key_id(secret: str, *, version: int = PROOF_VERSION) -> str:
@@ -295,13 +272,12 @@ def dispatch_proof_secret_for_clients(
         or type(proof_version) is not int
     ):
         return ""
-    if proof_version not in {PROOF_VERSION, FIELD_CANARY_PROOF_VERSION}:
+    if proof_version != PROOF_VERSION:
         return ""
 
     for addon_client in addon_clients:
         if (
-            proof_version == PROOF_VERSION
-            and getattr(addon_client, "_host_dispatch_proof_enabled", False)
+            getattr(addon_client, "_host_dispatch_proof_enabled", False)
             is True
         ):
             candidates = (
@@ -313,27 +289,6 @@ def dispatch_proof_secret_for_clients(
                 getattr(
                     addon_client,
                     "_host_dispatch_proof_staged_secret",
-                    "",
-                ),
-            )
-        elif (
-            proof_version == FIELD_CANARY_PROOF_VERSION
-            and getattr(
-                addon_client,
-                "_field_canary_host_dispatch_proof_enabled",
-                False,
-            )
-            is True
-        ):
-            candidates = (
-                getattr(
-                    addon_client,
-                    "_field_canary_host_dispatch_proof_secret",
-                    "",
-                ),
-                getattr(
-                    addon_client,
-                    "_field_canary_previous_host_dispatch_proof_secret",
                     "",
                 ),
             )
@@ -378,24 +333,11 @@ def verify_dispatch_proof(
     if not isinstance(proof, dict):
         raise DispatchProofError("dispatch_proof_schema_invalid")
     version = proof.get("v")
-    if type(version) is not int or version not in {
-        PROOF_VERSION,
-        FIELD_CANARY_PROOF_VERSION,
-    }:
+    if type(version) is not int or version != PROOF_VERSION:
         raise DispatchProofError("dispatch_proof_version_invalid")
-    expected_keys = (
-        _STANDARD_EXPECTED_KEYS
-        if version == PROOF_VERSION
-        else _V2_EXPECTED_KEYS
-    )
-    if frozenset(proof) != expected_keys:
+    if frozenset(proof) != _STANDARD_EXPECTED_KEYS:
         raise DispatchProofError("dispatch_proof_schema_invalid")
-    expected_purpose = (
-        PROOF_PURPOSE
-        if version == PROOF_VERSION
-        else FIELD_CANARY_PROOF_PURPOSE
-    )
-    if proof.get("purpose") != expected_purpose:
+    if proof.get("purpose") != PROOF_PURPOSE:
         raise DispatchProofError("dispatch_proof_purpose_invalid")
     if type(proof.get("iat")) is not int or type(proof.get("exp")) is not int:
         raise DispatchProofError("dispatch_proof_time_invalid")
@@ -445,15 +387,9 @@ def verify_dispatch_proof(
         "controlled_execution",
         "operations_patrol",
     }
-    if not transaction_id or (
-        version == PROOF_VERSION
-        and authority not in standard_authorities
-    ) or (
-        version == FIELD_CANARY_PROOF_VERSION
-        and authority != FIELD_CANARY_PROOF_AUTHORITY
-    ):
+    if not transaction_id or authority not in standard_authorities:
         raise DispatchProofError("dispatch_proof_authority_invalid")
-    if authority in {"gateway_decision", FIELD_CANARY_PROOF_AUTHORITY}:
+    if authority == "gateway_decision":
         for field in (
             "commands_digest",
             "binding_digest",
@@ -462,26 +398,6 @@ def verify_dispatch_proof(
         ):
             if not _HEX_64.fullmatch(str(proof.get(field) or "")):
                 raise DispatchProofError("dispatch_proof_gateway_binding_invalid")
-    if version == FIELD_CANARY_PROOF_VERSION:
-        permit_id = proof.get("field_dispatch_permit_id")
-        permit_digest = proof.get("field_dispatch_permit_digest")
-        permit_exp = proof.get("field_dispatch_permit_exp")
-        if (
-            proof.get("field_dispatch_permit_schema_version")
-            != FIELD_DISPATCH_PERMIT_SCHEMA_VERSION
-            or type(permit_id) is not str
-            or not _FIELD_PERMIT_ID.fullmatch(permit_id)
-            or type(permit_digest) is not str
-            or not _HEX_64.fullmatch(permit_digest)
-            or permit_id != "fcdpmt_" + permit_digest[:32]
-            or type(permit_exp) is not int
-            or permit_exp <= issued_at
-            or expires_at != min(
-                issued_at + PROOF_MAX_TTL_SECONDS,
-                permit_exp,
-            )
-        ):
-            raise DispatchProofError("dispatch_proof_field_permit_invalid")
     return dict(proof)
 
 
@@ -554,10 +470,6 @@ async def async_consume_dispatch_proof(
 
 __all__ = [
     "DispatchProofError",
-    "FIELD_CANARY_PROOF_AUTHORITY",
-    "FIELD_CANARY_PROOF_PURPOSE",
-    "FIELD_CANARY_PROOF_VERSION",
-    "FIELD_DISPATCH_PERMIT_SCHEMA_VERSION",
     "async_build_loaded_identity_evidence",
     "async_consume_dispatch_proof",
     "canonical_envelope_projection",

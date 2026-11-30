@@ -28,11 +28,6 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_CLEANUP_LEGACY_PAIR_TOKENS,
-    CONF_REFRESH_REGISTRY_SOURCE_ENABLED,
-    CONF_OBSERVATION_REFRESH_PROVIDER_RUNTIME_ENABLED,
-    CONF_OBSERVATION_REFRESH_PROVIDER_REQUEST_SECRET,
-    CONF_OBSERVATION_REFRESH_PROVIDER_PREVIOUS_REQUEST_SECRET,
-    CONF_OBSERVATION_REFRESH_PROVIDER_REPLAY_INTEGRITY_SECRET,
     DOMAIN,
     MODE_HOME,
     MODE_SHOWROOM,
@@ -66,23 +61,12 @@ from .ha_adapter import (
 from .room_merge_view import RoomMergeViewMixin
 from .sensor_event_filter import EnvironmentTelemetryFilter
 from .listener_registry_runtime import is_explicitly_managed_device_row
-from .refresh_registry_publisher import (
-    RefreshRegistryPublisherError,
-    async_publish_refresh_registry_snapshot_once,
-)
 from .service_registration import register_smart_agent_services, remove_smart_agent_services, ServiceRegistration
 from .service_runtime import build_entry_service_runtime
 from .websocket_handlers import build_smart_agent_websocket_commands
 from .websocket_registration import register_smart_agent_websocket_commands
 from .view_registration import register_host_views
 from .ld2410_maintenance_bridge import LD2410MaintenanceMQTTBridge
-from .observation_refresh_provider_request_attestation import (
-    ObservationRefreshProviderRequestVerificationError,
-)
-from .observation_refresh_provider_view import (
-    make_observation_refresh_provider_view,
-    setup_observation_refresh_provider_view,
-)
 
 
 # AI Scene snake_case/legacy 仅作为迁移兼容入口，统一集中管理。
@@ -902,6 +886,39 @@ class SmartAgentListenerDiagnosticsView(HomeAssistantView):
     requires_auth = True
 
     @staticmethod
+    def _resolve_listener_runtime_version(coord: Any, integration_version: str) -> tuple[str, str]:
+        """Resolve real Core/Add-on runtime version instead of self-comparing HA integration version."""
+        direct = str(getattr(coord, "_addon_runtime_version", "") or "").strip()
+        if direct and direct.lower() != "unknown":
+            return direct, "coordinator_handshake"
+        client = getattr(coord, "_addon_client", None)
+        client_ver = str(getattr(client, "last_core_version", "") or "").strip()
+        if client_ver and client_ver.lower() != "unknown":
+            return client_ver, "addon_client_handshake"
+        from custom_components.smart_agent.protocol_handshake import extract_core_runtime_version
+
+        hs_ver = extract_core_runtime_version(getattr(client, "last_protocol_handshake", None))
+        if hs_ver:
+            return hs_ver, "addon_client_handshake"
+        return integration_version, "integration_fallback"
+
+    @classmethod
+    def _version_diagnostics_fields(cls, coord: Any) -> tuple[str, str, dict[str, Any]]:
+        integration_version = str(coord._integration_version or "unknown")
+        runtime_version, source = cls._resolve_listener_runtime_version(coord, integration_version)
+        from custom_components.smart_agent.protocol_handshake import (
+            BRIDGE_PROTOCOL_VERSION,
+            evaluate_protocol_handshake,
+        )
+
+        handshake = evaluate_protocol_handshake(
+            ha_integration_version=integration_version,
+            ha_protocol_version=BRIDGE_PROTOCOL_VERSION,
+            core_version=runtime_version,
+        )
+        return integration_version, runtime_version, {"runtime_version_source": source, "protocol_handshake": handshake}
+
+    @staticmethod
     def _delivery_failure_fields(bridge: Any) -> dict[str, Any]:
         if bridge is None or not hasattr(type(bridge), "delivery_diagnostics"):
             return {}
@@ -953,16 +970,14 @@ class SmartAgentListenerDiagnosticsView(HomeAssistantView):
         listener_set = set(listener_entity_ids)
         sync_status_raw = coord._last_addon_device_sync_status
         sync_status = dict(sync_status_raw) if isinstance(sync_status_raw, dict) else {}
-        runtime_version = str(coord._integration_version or "unknown")
+        integration_version, runtime_version, version_meta = self._version_diagnostics_fields(coord)
         loaded_identity_evidence: dict[str, Any] = {}
-        identity_builder = globals().get(
-            "_async_build_host_proof_loaded_identity_evidence"
-        )
+        identity_builder = globals().get("_async_build_host_proof_loaded_identity_evidence")
         if callable(identity_builder):
             loaded_identity_evidence = await identity_builder(
                 hass,
                 coord._addon_client,
-                integration_version=runtime_version,
+                integration_version=integration_version,
                 runtime_version=runtime_version,
                 integration_source=dict(_LOADED_INTEGRATION_SOURCE_IDENTITY),
             )
@@ -1064,8 +1079,9 @@ class SmartAgentListenerDiagnosticsView(HomeAssistantView):
             {
                 "ok": True,
                 "source": "ha_listener_runtime",
-                "integration_version": runtime_version,
+                "integration_version": integration_version,
                 "runtime_version": runtime_version,
+                **version_meta,
                 "loaded_identity_evidence": loaded_identity_evidence,
                 "internal_event_bridge": internal_event_bridge,
                 "enabled": enabled,
@@ -2412,49 +2428,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await coordinator.async_config_entry_first_refresh()
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
-    provider_options = {
-        **dict(entry.data or {}),
-        **dict(entry.options or {}),
-    }
-    try:
-        provider_view_cleanup = setup_observation_refresh_provider_view(
-            hass=hass,
-            entry_id=entry.entry_id,
-            enabled=provider_options.get(
-                CONF_OBSERVATION_REFRESH_PROVIDER_RUNTIME_ENABLED,
-                False,
-            ),
-            request_attestation_secret=provider_options.get(
-                CONF_OBSERVATION_REFRESH_PROVIDER_REQUEST_SECRET,
-                "",
-            ),
-            previous_request_attestation_secret=provider_options.get(
-                CONF_OBSERVATION_REFRESH_PROVIDER_PREVIOUS_REQUEST_SECRET,
-                "",
-            ),
-            replay_integrity_secret=provider_options.get(
-                CONF_OBSERVATION_REFRESH_PROVIDER_REPLAY_INTEGRITY_SECRET,
-                "",
-            ),
-            clock=lambda: dt_util.now(),
-            trusted_peer=_is_trusted_addon_proxy_peer,
-            register_view=lambda: hass.http.register_view(
-                make_observation_refresh_provider_view(
-                    HomeAssistantView,
-                    trusted_peer=_is_trusted_addon_proxy_peer,
-                )()
-            ),
-        )
-    except ObservationRefreshProviderRequestVerificationError as exc:
-        _LOGGER.error(
-            "Observation-refresh Provider view setup blocked: %s",
-            str(exc),
-        )
-        hass.data[DOMAIN].pop(entry.entry_id, None)
-        await coordinator.async_shutdown()
-        return False
-    entry.async_on_unload(provider_view_cleanup)
-
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     register_host_views(hass, globals())
@@ -2467,31 +2440,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_create_background_task(
         hass, coordinator.async_start_listeners(), "smart_agent_listeners"
     )
-
-    refresh_registry_options = {
-        **dict(entry.data or {}),
-        **dict(entry.options or {}),
-    }
-    if refresh_registry_options.get(CONF_REFRESH_REGISTRY_SOURCE_ENABLED) is True:
-        async def _publish_registry_source_once() -> None:
-            try:
-                await async_publish_refresh_registry_snapshot_once(hass, entry)
-            except RefreshRegistryPublisherError as exc:
-                _LOGGER.warning(
-                    "[RegistrySource] one-shot publication blocked error=%s",
-                    str(exc),
-                )
-            except Exception as exc:
-                _LOGGER.warning(
-                    "[RegistrySource] one-shot publication failed type=%s",
-                    exc.__class__.__name__,
-                )
-
-        entry.async_create_background_task(
-            hass,
-            _publish_registry_source_once(),
-            "smart_agent_refresh_registry_source_once",
-        )
 
     # ── 注册 HA 服务 ──────────────────────────────────────────────
 

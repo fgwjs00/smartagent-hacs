@@ -8,7 +8,6 @@ deliberately outside this structural slice.
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import secrets
 from dataclasses import dataclass
@@ -18,7 +17,6 @@ from typing import Any, Mapping
 
 OUTPUT_ATTEMPT_SCHEMA_VERSION = "smartagent.output_attempt.v0.1"
 OUTPUT_RECEIPT_SCHEMA_VERSION = "smartagent.output_receipt.v0.1"
-OUTPUT_ATTESTATION_SCHEMA_VERSION = "smartagent.output_attestation.v0.1"
 _ATTEMPT_SEAL = object()
 _RECEIPT_SEAL = object()
 _OUTPUT_CLASSES = frozenset({"notification", "user_explicit_output"})
@@ -49,25 +47,6 @@ def _canonical_json(value: Any) -> str:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
-
-
-def _attestation_secret(value: Any) -> bytes:
-    if type(value) is str:
-        secret = value.encode("utf-8")
-    elif type(value) is bytes:
-        secret = value
-    else:
-        raise ValueError("output_attestation_secret_invalid")
-    if len(secret) < 32:
-        raise ValueError("output_attestation_secret_invalid")
-    return secret
-
-
-def output_attestation_key_id(secret: str | bytes) -> str:
-    key = _attestation_secret(secret)
-    return "outak_" + hashlib.sha256(
-        b"smartagent.output-attestation.key-id.v1\x00" + key
-    ).hexdigest()[:24]
 
 
 def _hex_digest(value: Any, *, reason: str) -> str:
@@ -271,159 +250,6 @@ def finalize_output_attempt(
     projection = dict(facts, receipt_id=receipt_id)
     projection["receipt_digest"] = _digest(projection)
     return OutputReceipt(projection, seal=_RECEIPT_SEAL)
-
-
-def _sign_output_attestation(
-    projection: Mapping[str, Any],
-    *,
-    kind: str,
-    principal_kind: str,
-    parent_attestation_id: str,
-    parent_attestation_digest: str,
-    secret: str | bytes,
-    ha_installation_digest: str,
-    bridge_config_entry_id: str,
-    issued_at: datetime,
-    expires_at: datetime,
-) -> dict[str, Any]:
-    key = _attestation_secret(secret)
-    installation = _hex_digest(
-        ha_installation_digest,
-        reason="output_attestation_installation_digest_invalid",
-    )
-    bridge_entry = _text(
-        bridge_config_entry_id,
-        reason="output_attestation_bridge_entry_invalid",
-    )
-    issued_text = _utc_text(issued_at)
-    expires_text = _utc_text(expires_at)
-    try:
-        issued = datetime.fromisoformat(issued_text[:-1] + "+00:00")
-        expires = datetime.fromisoformat(expires_text[:-1] + "+00:00")
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("output_attestation_time_invalid") from exc
-    try:
-        ttl_limit = issued + timedelta(seconds=120)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("output_attestation_time_invalid") from exc
-    if not issued < expires <= ttl_limit:
-        raise ValueError("output_attestation_time_invalid")
-    if kind == "attempt":
-        if parent_attestation_id or parent_attestation_digest:
-            raise ValueError("output_attestation_parent_invalid")
-    elif kind == "receipt":
-        if (
-            type(parent_attestation_id) is not str
-            or not parent_attestation_id.startswith("outat_")
-            or len(parent_attestation_id) != 38
-        ):
-            raise ValueError("output_attestation_parent_invalid")
-        _hex_digest(
-            parent_attestation_digest,
-            reason="output_attestation_parent_invalid",
-        )
-    else:
-        raise ValueError("output_attestation_kind_invalid")
-    body = json.loads(_canonical_json(dict(projection)))
-    body_digest = _digest(body)
-    facts = {
-        "schema_version": OUTPUT_ATTESTATION_SCHEMA_VERSION,
-        "kind": kind,
-        "key_id": output_attestation_key_id(key),
-        "ha_installation_digest": installation,
-        "bridge_config_entry_id": bridge_entry,
-        "principal_kind": principal_kind,
-        "parent_attestation_id": parent_attestation_id,
-        "parent_attestation_digest": parent_attestation_digest,
-        "issued_at": issued_text,
-        "expires_at": expires_text,
-        "body": body,
-        "body_digest": body_digest,
-    }
-    attestation_id = "outat_" + _digest(facts)[:32]
-    signed = dict(facts, attestation_id=attestation_id)
-    signature = hmac.new(
-        key,
-        b"smartagent.output-attestation.signature.v1\x00"
-        + _canonical_json(signed).encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    envelope = dict(signed, signature=signature)
-    envelope["attestation_digest"] = _digest(envelope)
-    return envelope
-
-
-def sign_output_attempt_attestation(
-    attempt: OutputAttempt,
-    *,
-    secret: str | bytes,
-    ha_installation_digest: str,
-    bridge_config_entry_id: str,
-    issued_at: datetime,
-    expires_at: datetime,
-) -> dict[str, Any]:
-    """Sign one redacted attempt for the dedicated output-ledger ingress."""
-    if type(attempt) is not OutputAttempt:
-        raise ValueError("output_attempt_required")
-    principal_kind = (
-        "system_health"
-        if attempt.execution_class == "notification"
-        else "ha_current_user"
-    )
-    return _sign_output_attestation(
-        attempt.to_dict(),
-        kind="attempt",
-        principal_kind=principal_kind,
-        parent_attestation_id="",
-        parent_attestation_digest="",
-        secret=secret,
-        ha_installation_digest=ha_installation_digest,
-        bridge_config_entry_id=bridge_config_entry_id,
-        issued_at=issued_at,
-        expires_at=expires_at,
-    )
-
-
-def sign_output_receipt_attestation(
-    receipt: OutputReceipt,
-    *,
-    parent_attestation: Mapping[str, Any],
-    secret: str | bytes,
-    ha_installation_digest: str,
-    bridge_config_entry_id: str,
-    issued_at: datetime,
-    expires_at: datetime,
-) -> dict[str, Any]:
-    """Sign one conservative Receipt and bind it to its attempt attestation."""
-    if type(receipt) is not OutputReceipt or type(parent_attestation) is not dict:
-        raise ValueError("output_receipt_required")
-    parent_body = parent_attestation.get("body")
-    if (
-        parent_attestation.get("kind") != "attempt"
-        or type(parent_body) is not dict
-        or parent_body.get("attempt_id") != receipt.attempt_id
-        or parent_body.get("attempt_digest") != receipt.attempt_digest
-    ):
-        raise ValueError("output_attestation_parent_invalid")
-    principal_kind = (
-        "system_health"
-        if receipt.execution_class == "notification"
-        else "ha_current_user"
-    )
-    return _sign_output_attestation(
-        receipt.to_dict(),
-        kind="receipt",
-        principal_kind=principal_kind,
-        parent_attestation_id=str(parent_attestation.get("attestation_id") or ""),
-        parent_attestation_digest=str(
-            parent_attestation.get("attestation_digest") or ""
-        ),
-        secret=secret,
-        ha_installation_digest=ha_installation_digest,
-        bridge_config_entry_id=bridge_config_entry_id,
-        issued_at=issued_at,
-        expires_at=expires_at,
-    )
 
 
 __all__: list[str] = []

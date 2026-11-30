@@ -1056,7 +1056,6 @@ async def async_call_service(
     execution_class: str = "",
     actor_ref: str = "",
     authority: Any = None,
-    output_ledger_publisher: Any = None,
 ) -> Any:
     """Execute an explicitly classified non-autonomous HA service call."""
     domain_text = str(domain or "").strip().lower()
@@ -1126,18 +1125,6 @@ async def async_call_service(
             audience_ref=audience_ref,
             ttl_seconds=ttl_seconds,
         )
-    output_claim = None
-    publisher_enabled = bool(
-        output_attempt is not None
-        and getattr(output_ledger_publisher, "enabled", False) is True
-    )
-    if publisher_enabled:
-        claim = getattr(output_ledger_publisher, "async_claim", None)
-        finalize = getattr(output_ledger_publisher, "async_finalize", None)
-        if not callable(claim) or not callable(finalize):
-            raise ValueError("output_ledger_publisher_invalid")
-        output_claim = await claim(output_attempt)
-
     try:
         await hass.services.async_call(domain_text, service_text, payload, blocking=blocking)
     except Exception as exc:
@@ -1147,37 +1134,9 @@ async def async_call_service(
                 setattr(exc, "smartagent_output_receipt", receipt.to_dict())
             except Exception:
                 pass
-            if output_claim is not None:
-                try:
-                    await output_ledger_publisher.async_finalize(
-                        receipt,
-                        output_claim,
-                    )
-                except Exception as ledger_exc:
-                    try:
-                        setattr(
-                            exc,
-                            "smartagent_output_ledger_error_type",
-                            ledger_exc.__class__.__name__,
-                        )
-                    except Exception:
-                        pass
         raise
     if output_attempt is not None:
-        receipt = finalize_output_attempt(output_attempt, accepted_by_ha=True)
-        if output_claim is not None:
-            try:
-                await output_ledger_publisher.async_finalize(
-                    receipt,
-                    output_claim,
-                )
-            except Exception as exc:
-                try:
-                    setattr(exc, "smartagent_output_receipt", receipt.to_dict())
-                except Exception:
-                    pass
-                raise
-        return receipt
+        return finalize_output_attempt(output_attempt, accepted_by_ha=True)
     return None
 
 

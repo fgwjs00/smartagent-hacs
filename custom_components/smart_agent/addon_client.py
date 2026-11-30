@@ -131,9 +131,6 @@ class AddOnClient:
         host_dispatch_proof_enabled: bool = False,
         host_dispatch_proof_current_secret: str = "",
         host_dispatch_proof_staged_secret: str = "",
-        field_canary_host_dispatch_proof_enabled: bool = False,
-        field_canary_host_dispatch_proof_secret: str = "",
-        field_canary_previous_host_dispatch_proof_secret: str = "",
     ) -> None:
         """初始化客户端。
 
@@ -146,12 +143,6 @@ class AddOnClient:
         :param host_dispatch_proof_current_secret: 当前 v3 验证密钥。
         :param host_dispatch_proof_staged_secret: 轮换期间仅用于验证的
                            staged v3 密钥，不用于签发。
-        :param field_canary_host_dispatch_proof_enabled: 是否启用独立的 v2
-                           Field Canary host-proof 验证 keyring。
-        :param field_canary_host_dispatch_proof_secret: 当前 v2 proof secret；
-                           不得复用普通 add-on bearer。
-        :param field_canary_previous_host_dispatch_proof_secret: 仅用于短暂
-                           rotation grace 的上一把 v2 proof secret。
         """
         self._base = (base_url.rstrip("/") if base_url else _build_addon_base_url(port))
         self._auth_token: str = auth_token.strip()
@@ -186,32 +177,8 @@ class AddOnClient:
             host_dispatch_proof_enabled or staged_host_proof_secret
         ) and not current_host_proof_secret:
             raise ValueError("host_dispatch_proof_current_secret_required")
-        if type(field_canary_host_dispatch_proof_enabled) is not bool:
-            raise ValueError("field_canary_host_dispatch_proof_enabled_invalid")
-        proof_secrets = (
-            field_canary_host_dispatch_proof_secret,
-            field_canary_previous_host_dispatch_proof_secret,
-        )
-        if any(type(secret) is not str for secret in proof_secrets):
-            raise ValueError("field_canary_host_dispatch_proof_secret_invalid")
-        normalized_proof_secrets = tuple(secret.strip() for secret in proof_secrets)
-        if any(
-            secret != normalized
-            or (secret and len(secret) < 32)
-            or any(ord(character) < 32 or ord(character) == 127 for character in secret)
-            for secret, normalized in zip(proof_secrets, normalized_proof_secrets)
-        ):
-            raise ValueError("field_canary_host_dispatch_proof_secret_invalid")
-        current_proof_secret, previous_proof_secret = normalized_proof_secrets
-        if field_canary_host_dispatch_proof_enabled and not current_proof_secret:
-            raise ValueError("field_canary_host_dispatch_proof_secret_required")
         nonempty_proof_secrets = tuple(
-            secret
-            for secret in (
-                *normalized_host_proof_secrets,
-                *normalized_proof_secrets,
-            )
-            if secret
+            secret for secret in normalized_host_proof_secrets if secret
         )
         if (
             len(set(nonempty_proof_secrets)) != len(nonempty_proof_secrets)
@@ -221,17 +188,12 @@ class AddOnClient:
         self._host_dispatch_proof_enabled = host_dispatch_proof_enabled
         self._host_dispatch_proof_current_secret = current_host_proof_secret
         self._host_dispatch_proof_staged_secret = staged_host_proof_secret
-        self._field_canary_host_dispatch_proof_enabled = (
-            field_canary_host_dispatch_proof_enabled
-        )
-        self._field_canary_host_dispatch_proof_secret = current_proof_secret
-        self._field_canary_previous_host_dispatch_proof_secret = (
-            previous_proof_secret
-        )
         self._session: aiohttp.ClientSession | None = None
         # 可用性缓存：避免每次推理都发 HTTP 健康检查
         self._avail_cache: bool = False
         self._avail_checked_at: float = 0.0
+        self.last_core_version: str = ""
+        self.last_protocol_handshake: dict[str, Any] | None = None
 
     @property
     def _auth_headers(self) -> dict[str, str]:
@@ -245,11 +207,33 @@ class AddOnClient:
 
     def _request_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         """Return per-request headers for legacy hand-written HTTP calls."""
+        from .protocol_handshake import BRIDGE_PROTOCOL_HEADER, BRIDGE_PROTOCOL_VERSION
+
         headers = dict(self._auth_headers)
         headers.setdefault("X-Request-ID", self._new_request_id())
+        headers.setdefault(BRIDGE_PROTOCOL_HEADER, str(BRIDGE_PROTOCOL_VERSION))
         if extra:
             headers.update(extra)
         return headers
+
+    def record_core_handshake(self, payload: dict[str, Any] | None, *, ha_integration_version: str = "") -> dict[str, Any]:
+        """Record observed Core runtime version and protocol compatibility verdict."""
+        from .protocol_handshake import (
+            BRIDGE_PROTOCOL_VERSION,
+            evaluate_protocol_handshake,
+            extract_core_runtime_version,
+        )
+
+        core_ver = extract_core_runtime_version(payload)
+        if core_ver:
+            self.last_core_version = core_ver
+        verdict = evaluate_protocol_handshake(
+            ha_integration_version=ha_integration_version,
+            ha_protocol_version=BRIDGE_PROTOCOL_VERSION,
+            core_version=self.last_core_version or "unknown",
+        )
+        self.last_protocol_handshake = verdict
+        return verdict
 
     @property
     def auth_headers(self) -> dict[str, str]:
@@ -297,8 +281,6 @@ class AddOnClient:
         for secret in (
             self._host_dispatch_proof_current_secret,
             self._host_dispatch_proof_staged_secret,
-            self._field_canary_host_dispatch_proof_secret,
-            self._field_canary_previous_host_dispatch_proof_secret,
         ):
             if secret and secret in out:
                 out = out.replace(secret, "***")
@@ -1818,232 +1800,6 @@ class AddOnClient:
             "POST",
             f"{self._ld2410_radar_path(entity_id)}/actions/{quote(clean_action, safe='')}",
             request_body,
-        )
-
-    async def _environment_calibration_request(
-        self,
-        method: str,
-        path: str,
-        body: dict[str, Any] | None = None,
-        *,
-        actor: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        actor_headers = self._signed_actor_headers(method, path, actor) if body is not None else None
-        result = await self.request_json(
-            method,
-            path,
-            body=body,
-            timeout=_HEALTH_TIMEOUT,
-            extra_headers=actor_headers, expected_body_types=(dict,)
-        )
-        if not isinstance(result, dict):
-            return None
-        status = int(result.get("status_code") or 0)
-        payload = result.get("body")
-        response = dict(payload) if isinstance(payload, dict) else {"ok": 200 <= status < 300}
-        response["__status"] = status
-        return response
-
-    def _signed_actor_headers(
-        self, method: str, path: str, actor: dict[str, Any] | None
-    ) -> dict[str, str]:
-        if not self._auth_token:
-            return {}
-        raw = actor if isinstance(actor, dict) else {
-            "mode": "system",
-            "actor_id": "smartagent-ha-internal",
-            "actor_name": "",
-            "is_admin": False,
-        }
-        claims = {
-            "mode": str(raw.get("mode") or "system"),
-            "actor_id": str(raw.get("actor_id") or "smartagent-ha-internal"),
-            "actor_name": str(raw.get("actor_name") or ""),
-            "is_admin": bool(raw.get("is_admin", False)),
-            "iat": int(time.time()),
-            "nonce": secrets.token_hex(16),
-        }
-        encoded = base64.urlsafe_b64encode(
-            json.dumps(claims, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).decode("ascii").rstrip("=")
-        signature = hmac.new(
-            self._auth_token.encode("utf-8"),
-            f"{str(method).upper()}\n{path}\n{encoded}".encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
-        return {"X-SA-Actor": encoded, "X-SA-Actor-Signature": signature}
-
-    def _environment_calibration_path(self, entity_id: str) -> str:
-        return f"/api/v1/devices/{quote(entity_id, safe='')}/environment-calibration"
-
-    async def get_environment_calibration(self, entity_id: str) -> dict[str, Any] | None:
-        """Read the add-on-owned environment calibration state."""
-        return await self._environment_calibration_request(
-            "GET", self._environment_calibration_path(entity_id)
-        )
-
-    async def post_environment_calibration_samples(
-        self,
-        entity_id: str,
-        samples: list[dict[str, Any]],
-        *,
-        actor: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        return await self._environment_calibration_request(
-            "POST",
-            f"{self._environment_calibration_path(entity_id)}/samples",
-            {"samples": list(samples)},
-            actor=actor,
-        )
-
-    async def create_environment_calibration_suggestion(
-        self,
-        entity_id: str,
-        body: dict[str, Any],
-        *,
-        actor: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        return await self._environment_calibration_request(
-            "POST",
-            f"{self._environment_calibration_path(entity_id)}/suggestions",
-            dict(body),
-            actor=actor,
-        )
-
-    async def apply_environment_calibration(
-        self,
-        entity_id: str,
-        suggestion_id: str,
-        expected_version: int,
-        *,
-        confirmation_token: str = "",
-        actor: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        body: dict[str, Any] = {
-            "suggestion_id": str(suggestion_id),
-            "expected_version": int(expected_version),
-        }
-        if confirmation_token:
-            body["confirmation_token"] = str(confirmation_token)
-        return await self._environment_calibration_request(
-            "POST", f"{self._environment_calibration_path(entity_id)}/apply", body, actor=actor
-        )
-
-    async def rollback_environment_calibration(
-        self,
-        entity_id: str,
-        expected_version: int,
-        *,
-        confirmation_token: str = "",
-        actor: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        body: dict[str, Any] = {"expected_version": int(expected_version)}
-        if confirmation_token:
-            body["confirmation_token"] = str(confirmation_token)
-        return await self._environment_calibration_request(
-            "POST", f"{self._environment_calibration_path(entity_id)}/rollback", body, actor=actor
-        )
-
-    async def _firmware_request(
-        self,
-        method: str,
-        path: str,
-        body: dict[str, Any] | None = None,
-        *,
-        actor: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        actor_headers = self._signed_actor_headers(method, path, actor) if body is not None else None
-        result = await self.request_json(
-            method,
-            path,
-            body=body,
-            timeout=_HEALTH_TIMEOUT,
-            extra_headers=actor_headers, expected_body_types=(dict,)
-        )
-        if not isinstance(result, dict):
-            return None
-        status = int(result.get("status_code") or 0)
-        payload = result.get("body")
-        response = dict(payload) if isinstance(payload, dict) else {"ok": 200 <= status < 300}
-        response["__status"] = status
-        return response
-
-    @staticmethod
-    def _firmware_path(entity_id: str) -> str:
-        return f"/api/v1/devices/{quote(entity_id, safe='')}/firmware"
-
-    async def list_firmware_images(self) -> dict[str, Any] | None:
-        return await self._firmware_request("GET", "/api/v1/firmware/images")
-
-    async def upload_firmware_image(
-        self,
-        image: bytes,
-        manifest: dict[str, Any],
-        *,
-        actor: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        path = "/api/v1/firmware/images"
-        try:
-            manifest_header = base64.urlsafe_b64encode(
-                json.dumps(dict(manifest), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            ).decode("ascii").rstrip("=")
-        except (TypeError, ValueError) as exc:
-            _LOGGER.warning(
-                "[AddOnClient] invalid firmware manifest operation=AddOnClient.upload_firmware_image "
-                "stage=manifest_encode exception_type=%s", type(exc).__name__,
-            )
-            return {"ok": False, "error": "firmware_manifest_invalid", "__status": 400}
-        headers = self._request_headers(self._signed_actor_headers("POST", path, actor))
-        headers.update({"Content-Type": "application/octet-stream", "X-SA-Firmware-Manifest": manifest_header})
-        try:
-            session = await self._get_session()
-            async with session.post(
-                f"{self._base}{path}", data=bytes(image), headers=headers, timeout=_HEALTH_TIMEOUT
-            ) as resp:
-                payload = await self._read_response_json(resp, operation="AddOnClient.upload_firmware_image", expected=(dict,), content_type=None)
-                response = dict(payload) if isinstance(payload, dict) else {"ok": 200 <= resp.status < 300}
-                response["__status"] = int(resp.status)
-                return response
-        except Exception as exc:
-            handled = self._handle_request_failure(exc, operation="AddOnClient.upload_firmware_image", request_id=headers["X-Request-ID"])
-            return handled if isinstance(handled, dict) else None
-
-    async def get_device_firmware(self, entity_id: str) -> dict[str, Any] | None:
-        return await self._firmware_request("GET", self._firmware_path(entity_id))
-
-    async def plan_device_firmware(
-        self, entity_id: str, image_sha256: str, *, actor: dict[str, Any] | None = None
-    ) -> dict[str, Any] | None:
-        return await self._firmware_request(
-            "POST", f"{self._firmware_path(entity_id)}/plan", {"image_sha256": str(image_sha256)}, actor=actor
-        )
-
-    async def execute_device_firmware(
-        self, entity_id: str, body: dict[str, Any], *, actor: dict[str, Any] | None = None
-    ) -> dict[str, Any] | None:
-        return await self._firmware_request(
-            "POST", f"{self._firmware_path(entity_id)}/execute", dict(body), actor=actor
-        )
-
-    async def retry_device_firmware(
-        self, entity_id: str, transaction_id: str, *, actor: dict[str, Any] | None = None
-    ) -> dict[str, Any] | None:
-        return await self._firmware_request(
-            "POST", f"{self._firmware_path(entity_id)}/retry", {"transaction_id": str(transaction_id)}, actor=actor
-        )
-
-    async def cancel_device_firmware(
-        self, entity_id: str, transaction_id: str, *, actor: dict[str, Any] | None = None
-    ) -> dict[str, Any] | None:
-        return await self._firmware_request(
-            "POST", f"{self._firmware_path(entity_id)}/cancel", {"transaction_id": str(transaction_id)}, actor=actor
-        )
-
-    async def get_device_firmware_transaction(
-        self, entity_id: str, transaction_id: str
-    ) -> dict[str, Any] | None:
-        return await self._firmware_request(
-            "GET", f"{self._firmware_path(entity_id)}/transactions/{quote(str(transaction_id), safe='')}"
         )
 
     async def get_energy(self) -> list[dict[str, Any]] | dict[str, Any] | None:

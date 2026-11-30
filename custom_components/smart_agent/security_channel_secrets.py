@@ -8,17 +8,8 @@ MIN_DEDICATED_SECRET_LENGTH = 32
 
 ADDON_AUTH_TOKEN_KEY = "addon_auth_token"
 DEDICATED_SECURITY_CHANNEL_SECRET_KEYS = (
-    "refresh_registry_ingress_secret",
-    "refresh_registry_attestation_secret",
-    "observation_refresh_provider_request_secret",
-    "observation_refresh_provider_previous_request_secret",
-    "observation_refresh_provider_replay_integrity_secret",
-    "output_ledger_ingress_secret",
-    "output_ledger_attestation_secret",
     "host_dispatch_proof_current_secret",
     "host_dispatch_proof_staged_secret",
-    "field_canary_host_dispatch_proof_secret",
-    "field_canary_previous_host_dispatch_proof_secret",
 )
 
 

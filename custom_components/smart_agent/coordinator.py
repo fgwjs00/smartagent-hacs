@@ -167,9 +167,6 @@ from .const import (
     DEFAULT_FILE_LOG_LEVEL,
     CONF_ADDON_AUTH_TOKEN,
     CONF_ADDON_BASE_URL,
-    CONF_FIELD_CANARY_HOST_DISPATCH_PROOF_ENABLED,
-    CONF_FIELD_CANARY_HOST_DISPATCH_PROOF_SECRET,
-    CONF_FIELD_CANARY_PREVIOUS_HOST_DISPATCH_PROOF_SECRET,
     DB_FILENAME,
     DOMAIN,
     LOG_FILENAME,
@@ -305,21 +302,7 @@ class SmartAgentCoordinator(
             base_url=_addon_base_url,
             port=_addon_port,
             auth_token=_addon_token,
-            field_canary_host_dispatch_proof_enabled=(
-                data.get(CONF_FIELD_CANARY_HOST_DISPATCH_PROOF_ENABLED, False)
-                is True
-            ),
-            field_canary_host_dispatch_proof_secret=(
-                data.get(CONF_FIELD_CANARY_HOST_DISPATCH_PROOF_SECRET) or ""
-            ),
-            field_canary_previous_host_dispatch_proof_secret=(
-                data.get(CONF_FIELD_CANARY_PREVIOUS_HOST_DISPATCH_PROOF_SECRET)
-                or ""
-            ),
         )
-        from .output_ledger_publisher import OutputLedgerPublisher
-
-        self._output_ledger_publisher = OutputLedgerPublisher(hass, entry)
 
         from .internal_event_bridge import InternalEventBridge
         from .receipt_outbox import receipt_outbox_path
@@ -585,7 +568,6 @@ class SmartAgentCoordinator(
                 {"message": message, "title": title},
                 execution_class="notification",
                 actor_ref="coordinator.notify",
-                output_ledger_publisher=self._output_ledger_publisher,
             ),
             "notify_dedup_persistent_notification",
         )
@@ -806,7 +788,6 @@ class SmartAgentCoordinator(
             await async_call_service(
                 self.hass, "persistent_notification", "create" if active else "dismiss", notification,
                 execution_class="notification", actor_ref="coordinator.addon_repair",
-                output_ledger_publisher=self._output_ledger_publisher,
             )
         except Exception as exc:
             confirmed = False
@@ -850,7 +831,6 @@ class SmartAgentCoordinator(
                 {"entity_id": target, "message": text},
                 execution_class="user_explicit_output",
                 authority=authority,
-                output_ledger_publisher=self._output_ledger_publisher,
             )
             receipt_id = str(getattr(receipt, "receipt_id", "") or "")
             self._sys_log(
@@ -2767,7 +2747,6 @@ class SmartAgentCoordinator(
                     },
                     execution_class="notification",
                     actor_ref="coordinator.pairing",
-                    output_ledger_publisher=self._output_ledger_publisher,
                 )
             else:
                 self._pairing_mode_end_time = 0
@@ -2782,7 +2761,6 @@ class SmartAgentCoordinator(
                     },
                     execution_class="notification",
                     actor_ref="coordinator.pairing",
-                    output_ledger_publisher=self._output_ledger_publisher,
                 )
             return
 
