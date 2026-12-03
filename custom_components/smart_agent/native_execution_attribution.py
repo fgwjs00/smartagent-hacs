@@ -123,7 +123,8 @@ class NativeExecutionAttribution:
 
     def _record_ai_observation(self, pending: dict, row: dict, transaction_id: str, context_id: str) -> None:
         if not (row.get("executed") is True and row.get("verified") is True
-                and row.get("state_attribution") == "smartagent_context" and self._is_latest_command(pending, row)):
+                and row.get("state_attribution") in {"smartagent_context", "hardware_async_reported"}
+                and self._is_latest_command(pending, row)):
             return
         # A reported setpoint retains correction lineage, not proof of an
         # environmental goal. Late history cannot replace a newer command.
@@ -165,7 +166,8 @@ class NativeExecutionAttribution:
     def _remember_verified_state(pending: dict, row: dict) -> None:
         previous = pending["verified_states"].get(row["entity_id"], {})
         if (row.get("action_seq", 0) >= previous.get("action_seq", -1) and row.get("executed") is True
-                and row.get("verified") is True and row.get("state_attribution") == "smartagent_context"):
+                and row.get("verified") is True
+                and row.get("state_attribution") in {"smartagent_context", "hardware_async_reported"}):
             pending["verified_states"][row["entity_id"]] = {
                 "state": (row.get("reported_state") or {}).get("state"),
                 "action_seq": row.get("action_seq", 0)}

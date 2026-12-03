@@ -438,14 +438,131 @@ def _summarize_decisions(
     return status, failed_count, matched_count, executed_count, failed_space_ids
 
 
+def _extract_state_value(raw: Any) -> str:
+    if isinstance(raw, dict):
+        return str(raw.get("state") or "").strip().lower()
+    return str(getattr(raw, "state", raw) or "").strip().lower()
+
+
+def _cap_space_id(cap: dict[str, Any]) -> str:
+    for key in ("space_id", "room", "area"):
+        val = str(cap.get(key, "")).strip()
+        if val:
+            return val
+    return ""
+
+
+def _device_has_patrol_anomaly(eid: str, cap: dict[str, Any], raw_state: Any, occ_state: str) -> bool:
+    dom = str(cap.get("domain", "")).lower()
+    if not dom and "." in eid:
+        dom = eid.split(".", 1)[0].lower()
+    st = _extract_state_value(raw_state)
+    if occ_state == "vacant" and dom in {"light", "fan", "climate", "switch"}:
+        return st not in {"", "off", "unavailable", "unknown"}
+    if occ_state == "occupied" and dom == "climate" and isinstance(raw_state, dict):
+        attrs = raw_state.get("attributes")
+        if isinstance(attrs, dict):
+            cur_t, tgt_t = attrs.get("current_temperature"), attrs.get("temperature")
+            if isinstance(cur_t, (int, float)) and isinstance(tgt_t, (int, float)):
+                return abs(float(cur_t) - float(tgt_t)) >= 2.0
+    return False
+
+
+def _room_occ_state(snapshot: dict[str, Any], space_id: str) -> str:
+    pres = snapshot.get("presence_snapshot")
+    rooms = pres.get("rooms") if isinstance(pres, dict) else None
+    room_row = rooms.get(space_id) if isinstance(rooms, dict) else None
+    if isinstance(room_row, dict):
+        return str(room_row.get("state", "")).strip().lower()
+    return ""
+
+
+def _space_has_patrol_drift(space_id: str, snapshot: dict[str, Any]) -> bool:
+    states = snapshot.get("states") if isinstance(snapshot.get("states"), dict) else {}
+    caps = snapshot.get("device_capability_snapshot") if isinstance(snapshot.get("device_capability_snapshot"), dict) else {}
+    occ_state = _room_occ_state(snapshot, space_id)
+    for eid, cap in caps.items():
+        if not isinstance(cap, dict) or cap.get("managed", True) is False:
+            continue
+        if _cap_space_id(cap) == space_id and _device_has_patrol_anomaly(str(eid), cap, states.get(eid), occ_state):
+            return True
+    return False
+
+
+def _filter_spaces_by_set(spaces: tuple[str, ...], allowed: set[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    for sp in spaces:
+        if sp in allowed:
+            out.append(sp)
+    return tuple(out)
+
+
+def _spaces_from_payload_drift(owner: Any, source: str, patrol_spaces: tuple[str, ...]) -> tuple[str, ...]:
+    payload_builder = getattr(owner, "_build_patrol_safety_net_payload", None)
+    if not callable(payload_builder):
+        return patrol_spaces
+    snapshot = payload_builder(source=source)
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("states"), dict) or not snapshot["states"]:
+        return patrol_spaces
+    out: list[str] = []
+    for sp in patrol_spaces:
+        if _space_has_patrol_drift(sp, snapshot):
+            out.append(sp)
+    return tuple(out)
+
+
+def _resolve_patrol_drift_spaces(
+    owner: Any,
+    *,
+    source: str,
+    patrol_spaces: tuple[str, ...],
+    retry_run: bool,
+) -> tuple[str, ...]:
+    if source != "ha_low_frequency_patrol" or retry_run:
+        return patrol_spaces
+    if getattr(owner, "_patrol_drift_detected", None) is False:
+        return ()
+    explicit_drift = getattr(owner, "_patrol_drift_space_ids", None)
+    if explicit_drift is not None:
+        return _filter_spaces_by_set(patrol_spaces, set(_ordered_text_tuple(explicit_drift)))
+    if int(getattr(owner, "_patrol_no_change_count", 0) or 0) > 0:
+        return ()
+    return _spaces_from_payload_drift(owner, source, patrol_spaces)
+
+
+def _record_patrol_retry_state(
+    owner: Any,
+    automatic_submit_at: float | None,
+    failed_count: int,
+    failed_space_ids: tuple[str, ...],
+) -> None:
+    if automatic_submit_at is None:
+        return
+    if failed_count:
+        owner._ai_patrol_retry_space_ids = tuple(
+            dict.fromkeys(space_id for space_id in failed_space_ids if space_id)
+        )
+        owner._ai_patrol_retry_not_before_monotonic = automatic_submit_at + 60.0
+    else:
+        owner._ai_patrol_retry_space_ids = ()
+        owner._ai_patrol_retry_not_before_monotonic = 0.0
+
+
+def _patrol_skipped_no_drift(source: str, retry_run: bool) -> dict[str, Any]:
+    return {
+        "status": "skipped", "source": source, "reason": "no_abnormal_drift",
+        "retry_run": retry_run, "run_count": 0, "failed_count": 0,
+        "matched_count": 0, "executed_count": 0, "results": [],
+    }
+
+
 async def run_ai_patrol(
     owner: Any,
     *,
     source: str = "ha_low_frequency_patrol",
     build_task_occurrence: PatrolOccurrenceBuilder,
 ) -> dict[str, Any] | None:
-    """Reconcile current absolute state through the add-on decision path."""
-
+    """Reconcile current absolute state only when abnormal drift is present."""
     if not owner._is_enabled():
         return None
     if bool(getattr(owner, "_learning_mode", False)):
@@ -453,62 +570,33 @@ async def run_ai_patrol(
     if not bool(getattr(owner, "_patrol_enabled", False)):
         return None
 
-    configured_scope = _ordered_text_tuple(
-        getattr(owner, "_patrol_scope_space_ids", ())
-    )
-    excluded_scope = set(
-        _ordered_text_tuple(getattr(owner, "_patrol_excluded_space_ids", ()))
-    )
+    configured_scope = _ordered_text_tuple(getattr(owner, "_patrol_scope_space_ids", ()))
+    excluded_scope = set(_ordered_text_tuple(getattr(owner, "_patrol_excluded_space_ids", ())))
     patrol_spaces = _discover_patrol_spaces(owner, configured_scope, excluded_scope)
     if not patrol_spaces:
-        return {
-            "status": "skipped",
-            "reason": (
-                "patrol_scope_fully_excluded"
-                if configured_scope
-                else "patrol_scope_unavailable"
-            ),
-            "run_count": 0,
-            "results": [],
-        }
+        reason = "patrol_scope_fully_excluded" if configured_scope else "patrol_scope_unavailable"
+        return {"status": "skipped", "reason": reason, "run_count": 0, "results": []}
 
-    selected = _select_automatic_patrol_spaces(
-        owner,
-        source=source,
-        patrol_spaces=patrol_spaces,
-    )
+    selected = _select_automatic_patrol_spaces(owner, source=source, patrol_spaces=patrol_spaces)
     if selected is None:
         return None
     patrol_spaces, automatic_submit_at, automatic_retry_run = selected
-    quiet_policy, low_risk_policy, interval_minutes, policy = (
-        _patrol_prompt_contract(
-            owner,
-            configured_scope=configured_scope,
-            excluded_scope=excluded_scope,
-        )
+    drift_spaces = _resolve_patrol_drift_spaces(
+        owner, source=source, patrol_spaces=patrol_spaces, retry_run=automatic_retry_run,
+    )
+    if not drift_spaces:
+        owner._sys_log("INFO", f"[AIPatrol] skipped slow-brain reconciliation: no_abnormal_drift source={source}")
+        return _patrol_skipped_no_drift(source, automatic_retry_run)
+    quiet_policy, low_risk_policy, interval_minutes, policy = _patrol_prompt_contract(
+        owner, configured_scope=configured_scope, excluded_scope=excluded_scope,
     )
     decisions = await _run_patrol_decisions(
-        owner,
-        patrol_spaces=patrol_spaces,
-        source=source,
-        quiet_policy=quiet_policy,
-        low_risk_policy=low_risk_policy,
-        occurrence_interval_minutes=interval_minutes,
-        occurrence_policy=policy,
-        build_task_occurrence=build_task_occurrence,
+        owner, patrol_spaces=drift_spaces, source=source, quiet_policy=quiet_policy,
+        low_risk_policy=low_risk_policy, occurrence_interval_minutes=interval_minutes,
+        occurrence_policy=policy, build_task_occurrence=build_task_occurrence,
     )
-    status, failed_count, matched_count, executed_count, failed_space_ids = (
-        _summarize_decisions(decisions)
-    )
-    if automatic_submit_at is not None:
-        if failed_count:
-            owner._ai_patrol_retry_space_ids = tuple(
-                dict.fromkeys(space_id for space_id in failed_space_ids if space_id)
-            )
-            owner._ai_patrol_retry_not_before_monotonic = automatic_submit_at + 60.0
-        else:
-            owner._ai_patrol_retry_space_ids = ()
-            owner._ai_patrol_retry_not_before_monotonic = 0.0
+    status, failed_count, matched_count, executed_count, failed_space_ids = _summarize_decisions(decisions)
+    _record_patrol_retry_state(owner, automatic_submit_at, failed_count, failed_space_ids)
     owner._sys_log(
         "WARN" if failed_count else "INFO",
         "[AIPatrol] absolute-state reconciliation completed | "
@@ -516,14 +604,9 @@ async def run_ai_patrol(
         f"executed={executed_count} source={source}",
     )
     return {
-        "status": status,
-        "source": source,
-        "retry_run": automatic_retry_run,
-        "run_count": len(decisions),
-        "failed_count": failed_count,
-        "matched_count": matched_count,
-        "executed_count": executed_count,
-        "results": decisions,
+        "status": status, "source": source, "retry_run": automatic_retry_run,
+        "run_count": len(decisions), "failed_count": failed_count,
+        "matched_count": matched_count, "executed_count": executed_count, "results": decisions,
     }
 
 

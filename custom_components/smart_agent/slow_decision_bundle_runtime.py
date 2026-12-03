@@ -473,7 +473,7 @@ def build_addon_slow_decision_bundle(
     )
     is_voice = normalized_source == "voice" or normalized_source.startswith("voice_")
     is_user_explicit = bool(is_voice and user_explicit_voice is True) or (
-        normalized_source == "manual"
+        normalized_source in {"manual", "mcp"}
     )
     decision_objective = (
         "environment_reconciliation"

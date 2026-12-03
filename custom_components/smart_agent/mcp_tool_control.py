@@ -36,6 +36,23 @@ async def smart_device_list(context: McpToolContext) -> dict:
     return mcp_text(result_text)
 
 
+def _mcp_control_outcome_response(outcome: Any, trigger_str: str) -> dict:
+    if not isinstance(outcome, dict):
+        return mcp_text(f"指令已执行: {trigger_str[:100]}")
+    if outcome.get("ok") is False:
+        err = str(outcome.get("error") or outcome.get("reason") or "执行失败")
+        return mcp_text(f"错误：指令未执行成功 ({err})", is_error=True)
+    if "executed_count" in outcome and int(outcome.get("executed_count") or 0) <= 0:
+        reason = str(
+            outcome.get("execution_suppressed_reason")
+            or outcome.get("reply")
+            or outcome.get("reason")
+            or "未生成可执行动作"
+        )
+        return mcp_text(f"指令未执行设备动作: {reason}", is_error=True)
+    return mcp_text(f"指令已执行: {trigger_str[:100]}")
+
+
 async def smart_control(context: McpToolContext) -> dict:
     hass, coordinator, tool_args, hass_user = (
         context.hass,
@@ -79,7 +96,6 @@ async def smart_control(context: McpToolContext) -> dict:
     trigger_str = f"[MCP外部调用指令] 对设备「{device_name}」({eid}) 执行: {cmd[:200]}"
     _LOGGER.info("[MCP Tools] 接收到控制任务: %s", trigger_str)
 
-    # 通过异步任务派发给 Add-on 慢脑处理（受完整保护层拦截）
-    hass.async_create_task(coordinator._run_addon_decision(trigger_str, source="mcp"))
-
-    return mcp_text(f"指令已安全提交: {trigger_str[:100]}")
+    # 同步等待 Add-on 决策与受控执行结果，禁止后台丢弃或未执行报成功
+    outcome = await coordinator._run_addon_decision(trigger_str, source="mcp")
+    return _mcp_control_outcome_response(outcome, trigger_str)

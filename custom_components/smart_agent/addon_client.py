@@ -509,6 +509,28 @@ class AddOnClient:
         response["__status"] = status
         return response
 
+    @staticmethod
+    def _decision_operator_headers(
+        payload: dict[str, Any],
+        *,
+        trigger: str,
+        bundle: dict[str, Any] | None,
+        user_explicit_voice: bool,
+    ) -> dict[str, str] | None:
+        bundle_explicit = bool(
+            isinstance(bundle, dict)
+            and str(bundle.get("cmd_source") or "").strip().upper() == "USER_EXPLICIT"
+            and str(bundle.get("source") or "") in {"ha_bridge_manual", "ha_bridge_mcp"}
+        )
+        if not (user_explicit_voice or bundle_explicit):
+            return None
+        payload["user_goal"] = str(trigger or "").strip()
+        payload["is_voice" if user_explicit_voice else "user_explicit_operator"] = True
+        return {
+            "X-SA-Execution-Intent": "user_explicit",
+            "X-SA-Actor-Class": "authenticated_gateway_operator",
+        }
+
     async def run_decision(
         self,
         *,
@@ -526,14 +548,9 @@ class AddOnClient:
         }
         if bundle is not None:
             payload["bundle"] = {**dict(bundle), "request_id": normalized_request_id}
-        operator_headers: dict[str, str] | None = None
-        if user_explicit_voice:
-            payload["user_goal"] = str(trigger or "").strip()
-            payload["is_voice"] = True
-            operator_headers = {
-                "X-SA-Execution-Intent": "user_explicit",
-                "X-SA-Actor-Class": "authenticated_gateway_operator",
-            }
+        operator_headers = self._decision_operator_headers(
+            payload, trigger=trigger, bundle=bundle, user_explicit_voice=user_explicit_voice
+        )
 
         result = await self.request_json(
             "POST",

@@ -9,6 +9,11 @@ from .fast_path_rollout import FastPathRollout
 from .service_contracts import STATEFUL_EXECUTION_DOMAINS
 from .action_execution_context import self_trigger_scope
 
+_CROSS_COMFORT_SHADING_DOMAINS = frozenset({"climate", "cover", "fan", "humidifier", "water_heater"})
+_CROSS_COMFORT_SHADING_CAPABILITIES = frozenset({
+    "climate", "cover", "shading", "fan", "hvac", "air_conditioner", "humidifier",
+})
+
 
 @dataclass(frozen=True, slots=True)
 class FastPathExecution:
@@ -20,6 +25,98 @@ class FastPathExecution:
     result_payload: dict
     suppressed_reason: str
     audit_pending: bool
+
+
+def _first_space_field(info: dict[str, Any]) -> str:
+    for key in ("space_id", "room", "area"):
+        val = str(info.get(key, "")).strip()
+        if val:
+            return val
+    return ""
+
+
+def _resolve_trigger_space(request: FastPathRequest, raw_result: dict[str, Any]) -> str:
+    rl = raw_result.get("room_lighting")
+    rl_space = rl.get("space_id", "") if isinstance(rl, dict) else ""
+    diag_space = request.diagnostics.get("active_space", "") if isinstance(request.diagnostics, dict) else ""
+    for candidate in (raw_result.get("trigger_room", ""), rl_space, diag_space):
+        val = str(candidate or "").strip()
+        if val:
+            return val
+    dev_info = getattr(request.host, "device_info", None)
+    if isinstance(dev_info, dict) and isinstance(dev_info.get(request.trigger.entity_id), dict):
+        return _first_space_field(dev_info[request.trigger.entity_id])
+    return ""
+
+
+def _is_eligible_cross_domain_device(eid: str, info: dict[str, Any], active_space: str) -> bool:
+    if info.get("managed", True) is False or str(info.get("control_mode", "")).lower() == "ha":
+        return False
+    dom = str(info.get("domain", "")).lower()
+    if not dom and "." in eid:
+        dom = eid.split(".", 1)[0].lower()
+    cap = str(info.get("capability") or info.get("type") or "").lower()
+    if dom not in _CROSS_COMFORT_SHADING_DOMAINS and cap not in _CROSS_COMFORT_SHADING_CAPABILITIES:
+        return False
+    if not active_space:
+        return True
+    return _first_space_field(info) == active_space
+
+
+def _room_has_pending_cross_domain_devices(
+    request: FastPathRequest,
+    raw_result: dict[str, Any],
+    actions: list[dict[str, Any]],
+) -> bool:
+    active_space = _resolve_trigger_space(request, raw_result)
+    handled = {str(a.get("entity_id", "")).strip() for a in actions if isinstance(a, dict)}
+    snap = request.snapshot if isinstance(request.snapshot, dict) else {}
+    for source in (getattr(request.host, "device_info", None), snap.get("device_info"), snap.get("device_capability_snapshot")):
+        if not isinstance(source, dict):
+            continue
+        for eid, info in source.items():
+            if isinstance(info, dict) and str(eid) not in handled and _is_eligible_cross_domain_device(str(eid), info, active_space):
+                return True
+    return False
+
+
+def _should_schedule_slow_audit(
+    request: FastPathRequest,
+    decision: FastPathResponse,
+    rollout: FastPathRollout,
+    raw_result: dict[str, Any],
+    suppressed_reason: str,
+) -> bool:
+    if not decision.matched or suppressed_reason or not decision.policy.validation.allowed:
+        return False
+    if raw_result.get("source") in {"room_lighting", "reflex_kernel", "explicit_command"}:
+        return False
+    if not request.host._fast_path_result_allows_slow_audit(rollout.selection.actions):
+        return False
+    if bool(getattr(request.host, "_fast_path_slow_audit_enabled", False)) or bool(raw_result.get("slow_audit_required")):
+        return True
+    return (
+        isinstance(rollout.payload, dict)
+        and rollout.payload.get("mode") == "canary"
+        and raw_result.get("decision_reason") == "proactive_priority_handoff"
+    )
+
+
+def _maybe_schedule_fast_path_remainder(context: FastPathExecution) -> None:
+    if context.suppressed_reason:
+        return
+    if not context.rollout.decision.allow_execution:
+        return
+    if bool(getattr(context.request.host, "_learning_mode", False)):
+        return
+    if not isinstance(context.response.get("room_remainder_ref"), dict):
+        return
+    raw_result = context.decision.result if isinstance(context.decision.result, dict) else {}
+    if not _room_has_pending_cross_domain_devices(
+        context.request, raw_result, list(context.rollout.selection.actions or ()),
+    ):
+        return
+    schedule_fast_path_remainder(context.request, context.response)
 
 
 def prepare_fast_path_execution(
@@ -38,13 +135,7 @@ def prepare_fast_path_execution(
         payload["rollout_original_actions"] = rollout.selection.original_actions
         payload["rollout_blocked_actions"] = rollout.selection.blocked_actions
     raw_result = decision.result if isinstance(decision.result, dict) else {}
-    audit_pending = bool(
-        decision.matched
-        and raw_result.get("source") != "room_lighting"
-        and decision.policy.validation.allowed
-        and not reason
-        and request.host._fast_path_result_allows_slow_audit(rollout.selection.actions)
-    )
+    audit_pending = _should_schedule_slow_audit(request, decision, rollout, raw_result, reason)
     return FastPathExecution(
         request, response, decision, rollout, trace, payload, reason, audit_pending
     )
@@ -108,7 +199,7 @@ async def _report_suppressed(context: FastPathExecution) -> None:
         await _dispatch(context)
     else:
         _record_suppressed(context)
-    schedule_fast_path_remainder(request, context.response)
+    _maybe_schedule_fast_path_remainder(context)
 
 
 async def _execute_protected(context: FastPathExecution) -> dict[str, Any]:
@@ -161,4 +252,4 @@ async def submit_fast_path(context: FastPathExecution, causal_event: dict | None
     )
     execution_audit = await _execute_protected(context)
     await _handoff_audit(context, execution_audit, causal_event)
-    schedule_fast_path_remainder(context.request, context.response)
+    _maybe_schedule_fast_path_remainder(context)

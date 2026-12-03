@@ -239,6 +239,21 @@ def _initial_reply(result, nested) -> str:
     )
 
 
+def _planner_suppressed_control(result: dict[str, Any], nested: dict[str, Any]) -> bool:
+    for src in (result, nested):
+        if src.get("legacy_confirmation_required") is True or src.get("confirm_required") is True:
+            return True
+        if str(src.get("reason_code") or "") in {
+            "legacy_action_without_desired_state",
+            "desired_state_invalid",
+            "desired_state_world_snapshot_unavailable",
+        }:
+            return True
+        if isinstance(src.get("rejected_actions"), list) and len(src["rejected_actions"]) > 0:
+            return True
+    return False
+
+
 def _voice_reply(
     result,
     desired_states,
@@ -248,6 +263,7 @@ def _voice_reply(
     policy_rejected_action,
     policy_rejected_result,
     policy_unauthorized_speech,
+    suppressed_control: bool = False,
 ) -> str:
     if policy_rejected_action or policy_rejected_result:
         reply_text = policy_unauthorized_speech
@@ -264,7 +280,28 @@ def _voice_reply(
                 if executed > 0
                 else "语音控制未实际执行成功，请检查设备状态。"
             )
+    elif suppressed_control and not valid_actions:
+        reply_text = (
+            "该语音控制动作需要您确认后才能执行，暂未改动设备状态。"
+            if result.get("legacy_confirmation_required") is True or result.get("confirm_required") is True
+            else "已理解语音控制指令，但没有生成可安全执行的设备动作。"
+        )
     return reply_text
+
+
+def _fallback_decision_reply(
+    *,
+    is_voice: Any,
+    valid_actions: list[dict[str, Any]],
+    has_control_intent: bool,
+) -> str:
+    if is_voice and not valid_actions:
+        return (
+            "已理解语音控制指令，但没有生成可安全执行的设备动作。"
+            if has_control_intent
+            else "查询已完成，但没有可播报的结果。"
+        )
+    return "已处理" if valid_actions else "未命中可执行动作"
 
 
 def finalize_decision_reply(
@@ -286,6 +323,8 @@ def finalize_decision_reply(
     reply_text = _initial_reply(result, nested)
     policy_rejected_action = _policy_rejected_action(action_results)
     policy_rejected_result = _policy_rejected_result(result, final_outcome)
+    suppressed_control = _planner_suppressed_control(result, nested)
+    has_control_intent = bool(desired_states or suppressed_control)
     if is_voice:
         reply_text = _voice_reply(
             result,
@@ -296,23 +335,19 @@ def finalize_decision_reply(
             policy_rejected_action,
             policy_rejected_result,
             policy_unauthorized_speech,
+            suppressed_control=suppressed_control,
         )
     if final_outcome == "unknown" and valid_actions:
         reply_text = "设备动作的执行回执不完整，暂时无法确认结果，请检查设备状态。"
         if is_voice:
             result["speak"] = reply_text
     if not reply_text:
-        if is_voice and not valid_actions:
-            reply_text = (
-                "已理解语音控制指令，但没有生成可安全执行的设备动作。"
-                if desired_states
-                else "查询已完成，但没有可播报的结果。"
-            )
-        else:
-            reply_text = "已处理" if valid_actions else "未命中可执行动作"
+        reply_text = _fallback_decision_reply(
+            is_voice=is_voice,
+            valid_actions=valid_actions,
+            has_control_intent=has_control_intent,
+        )
     result["reply"] = reply_text
-    if is_voice and desired_states:
-        result["speak"] = reply_text
-    elif is_voice and not str(result.get("speak") or "").strip():
+    if is_voice and (has_control_intent or not str(result.get("speak") or "").strip()):
         result["speak"] = reply_text
     result.setdefault("status", "ok")

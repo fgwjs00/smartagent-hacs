@@ -122,6 +122,7 @@ def _valid_native_active_ai_row(row: dict[str, Any]) -> bool:
         and row.get("state_attribution") in {
             "smartagent_context",
             "idempotent_pre_existing_state",
+            "hardware_async_reported",
         }
     )
 

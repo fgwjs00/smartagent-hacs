@@ -56,8 +56,14 @@ def prepare_decision_confidence(
     result, bundle = context.records.result, context.emitter.bundle
     apply_arrival_lighting_confirmation_gate(result, actions=actions, context_snapshot=bundle)
     arbitration = str(result.get("arbitration_result") or "").strip()
+    is_user_explicit = str(bundle.get("cmd_source") or "").strip().upper() == "USER_EXPLICIT"
+    local_threshold = (
+        min(float(context.emitter.host.confidence_auto or 90), 60.0)
+        if is_user_explicit
+        else context.emitter.host.confidence_auto
+    )
     gate = evaluate_slow_brain_confidence_gate(
-        confidence=result.get("confidence"), threshold=context.emitter.host.confidence_auto
+        confidence=result.get("confidence"), threshold=local_threshold
     )
     validation = validate_auto_execution_arbitration(
         result if gate.log_code != "confidence_invalid" else {}, context_snapshot=bundle
@@ -144,7 +150,6 @@ def _set_confirmation_reply(
     context: DecisionPolicyContext, admission: DecisionConfidence, rejection: ConfidenceRejection
 ) -> None:
     result, bundle = context.records.result, context.emitter.bundle
-    nested = result.get("result") if isinstance(result.get("result"), dict) else {}
     if admission.local_block:
         result["reply"] = (
             context.policy_unauthorized_speech
@@ -154,11 +159,10 @@ def _set_confirmation_reply(
         if bundle.get("is_voice"):
             result["speak"] = context.policy_unauthorized_speech
     else:
-        result.setdefault(
-            "reply",
-            nested.get("reply")
-            or ("等待用户确认" if admission.confirm_required else "置信度不足，仅记录未执行"),
-        )
+        non_exec_reply = "等待用户确认" if admission.confirm_required else "置信度不足，仅记录未执行"
+        result["reply"] = non_exec_reply
+        if bundle.get("is_voice"):
+            result["speak"] = non_exec_reply
     result.setdefault("status", "ok")
 
 
