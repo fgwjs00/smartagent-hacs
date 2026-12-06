@@ -83,15 +83,9 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    coordinator: SmartAgentCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([
-        SmartAgentPausedSwitch(coordinator, entry.entry_id),
-        SmartAgentSensorMuteSwitch(coordinator, entry.entry_id),
-        SmartAgentLearningModeSwitch(coordinator, entry.entry_id),
-        SmartAgentHabitProactiveSwitch(coordinator, entry.entry_id),
-        SmartAgentFrigateSwitch(coordinator, entry.entry_id),
-        SmartAgentVisionSwitch(coordinator, entry.entry_id),
-    ])
+    """Retired: policy toggles are owned by the 8234 V5 management UI."""
+    del hass, entry
+    async_add_entities([])
 
 
 class SmartAgentPausedSwitch(CoordinatorEntity, SwitchEntity):

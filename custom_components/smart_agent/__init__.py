@@ -2327,8 +2327,6 @@ class SmartAgentDevicePairConfirmView(HomeAssistantView):
 
 
 PLATFORMS: list[Platform] = [
-    Platform.SENSOR,
-    Platform.SWITCH,
     Platform.CONVERSATION,
     Platform.UPDATE,  # Phase 9.7: 版本自动检查实体
 ]
@@ -2359,6 +2357,13 @@ LEGACY_ENTITY_IDS: tuple[str, ...] = (
     "text.smart_agent_habit_input",
     "text.smart_agent_rule_input",
     "sensor.smart_agent_config",
+    "sensor.smart_agent_status",
+    "switch.smart_agent_paused",
+    "switch.smart_agent_sensor_mute",
+    "switch.smart_agent_learning_mode",
+    "switch.smart_agent_habit_proactive",
+    "switch.smart_agent_frigate_enabled",
+    "switch.smart_agent_vision_enabled",
 )
 
 LEGACY_ENTITY_KEY_DOMAINS: dict[str, tuple[str, ...]] = {
@@ -2379,13 +2384,19 @@ LEGACY_ENTITY_KEY_DOMAINS: dict[str, tuple[str, ...]] = {
     "dev_select": ("select",),
     "habit_select": ("select",),
     "rule_select": ("select",),
-    "status": ("text",),
+    "status": ("text", "sensor"),
     "last_action": ("text",),
     "dev_entity": ("text",),
     "dev_desc": ("text",),
     "habit_input": ("text",),
     "rule_input": ("text",),
     "config": ("sensor",),
+    "paused": ("switch",),
+    "sensor_mute": ("switch",),
+    "learning_mode": ("switch",),
+    "habit_proactive": ("switch",),
+    "frigate_enabled": ("switch",),
+    "vision_enabled": ("switch",),
 }
 LEGACY_ENTITY_KEYS: tuple[str, ...] = tuple(LEGACY_ENTITY_KEY_DOMAINS)
 

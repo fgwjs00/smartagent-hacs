@@ -60,13 +60,9 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up SmartAgent sensors."""
-    coordinator: SmartAgentCoordinator = hass.data[DOMAIN][entry.entry_id]
-    unique = entry.entry_id
-
-    async_add_entities([
-        SmartAgentStatusSensor(coordinator, unique),
-    ])
+    """Retired: screen status reads Add-on runtime directly without HA status sensors."""
+    del hass, entry
+    async_add_entities([])
 
 
 class SmartAgentStatusSensor(CoordinatorEntity, SensorEntity):

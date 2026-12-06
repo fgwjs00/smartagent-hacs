@@ -1017,26 +1017,52 @@ class DevicesMixin:
                 self.async_set_updated_data({})
             return updated
 
+    async def _async_handle_ha_entity_removed(self, event: Any, data: dict[str, Any]) -> bool:
+        if (
+            event.event_type != "entity_registry_updated"
+            or str(data.get("action") or "").strip().lower() != "remove"
+        ):
+            return False
+        removed_eid = str(data.get("entity_id") or "").strip()
+        if removed_eid and (
+            removed_eid in self.device_info or removed_eid in self._managed_registry_entity_ids
+        ):
+            self.device_info.pop(removed_eid, None)
+            self._managed_registry_entity_ids.discard(removed_eid)
+            self._refresh_listeners_if_entity_set_changed()
+            await self._persist_device_record(removed_eid, action="delete")
+            self.async_set_updated_data({})
+        return True
+
+    def _registry_event_affects_entity_area(
+        self, event_type: str, data: dict[str, Any], changed_fields: dict[str, Any], eid: str, entry: Any,
+    ) -> bool:
+        if event_type == "entity_registry_updated" and eid == data.get("entity_id"):
+            return "area_id" in changed_fields or "device_id" in changed_fields
+        if event_type == "device_registry_updated" and "area_id" in changed_fields:
+            return getattr(entry, "device_id", None) == data.get("device_id")
+        if event_type == "area_registry_updated":
+            assignment = self._get_entity_area_assignment(eid) or {}
+            previous = self.device_info.get(eid, {})
+            return data.get("area_id") in {assignment.get("ha_area_id"), previous.get("ha_area_id")}
+        return False
+
     async def _async_ha_registry_area_changed(self, event: Any) -> None:
         data = event.data
+        if await self._async_handle_ha_entity_removed(event, data):
+            return
         if event.event_type == "entity_registry_updated" and data.get("old_entity_id"):
             await self._async_refresh_device_info_from_addon_devices(reason="ha_entity_rename", registry_event=data)
             self._refresh_listeners_if_entity_set_changed()
-        changed = set()
         changed_fields = data.get("changes") or {}
-        for eid in set(self.device_info) | set(self._managed_registry_entity_ids):
-            entry = er.async_get(self.hass).async_get(eid)
-            if (event.event_type == "entity_registry_updated" and eid == data.get("entity_id")
-                    and ("area_id" in changed_fields or "device_id" in changed_fields)):
-                changed.add(eid)
-            elif (event.event_type == "device_registry_updated" and "area_id" in changed_fields
-                    and getattr(entry, "device_id", None) == data.get("device_id")):
-                changed.add(eid)
-            elif event.event_type == "area_registry_updated":
-                assignment = self._get_entity_area_assignment(eid) or {}
-                previous = self.device_info.get(eid, {})
-                if data.get("area_id") in {assignment.get("ha_area_id"), previous.get("ha_area_id")}:
-                    changed.add(eid)
+        registry = er.async_get(self.hass)
+        changed = {
+            eid
+            for eid in set(self.device_info) | set(self._managed_registry_entity_ids)
+            if self._registry_event_affects_entity_area(
+                event.event_type, data, changed_fields, eid, registry.async_get(eid),
+            )
+        }
         await self.async_refresh_device_areas(changed_entity_ids=changed)
 
     async def async_sync_rooms_to_ha(self) -> dict:

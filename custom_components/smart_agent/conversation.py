@@ -7,6 +7,7 @@ from typing import Literal
 from homeassistant.components import conversation
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import intent
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.config_entries import ConfigEntry
 
 from .const import DOMAIN
@@ -36,6 +37,16 @@ class SmartAgentConversation(
         self.hass = hass
         self.coordinator = coordinator
         self._attr_unique_id = f"{coordinator._entry.entry_id}_conversation"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Group the Assist conversation entity under the SmartAgent device."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.coordinator._entry.entry_id)},
+            name="SmartAgent",
+            manufacturer="SmartAgent",
+            model="AI 智能家居控制器",
+        )
 
     @property
     def supported_languages(self) -> list[str] | Literal["*"]:

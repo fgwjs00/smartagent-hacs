@@ -1,4 +1,4 @@
-"""Config flow for SmartAgent: engine -> connect, with add-on connection options."""
+"""Config flow for SmartAgent: thin-host add-on connection setup and options."""
 from __future__ import annotations
 
 import voluptuous as vol
@@ -10,127 +10,73 @@ from homeassistant.helpers import selector
 
 from .const import (
     CONF_ACTIVE_AI_MODE,
-    CONF_COOLDOWN,
-    CONF_ENGINE,
     CONF_ADDON_AUTH_TOKEN,
     CONF_ADDON_BASE_URL,
     CONF_CLEANUP_LEGACY_PAIR_TOKENS,
-    CONF_OLLAMA_URL,
+    CONF_CLOUD_FALLBACK,
+    CONF_CONFIDENCE_AUTO,
+    CONF_CONFIDENCE_NOTIFY,
+    CONF_COOLDOWN,
+    CONF_ENGINE,
+    CONF_FRIGATE_ENABLED,
+    CONF_MODE,
     CONF_OLLAMA_MODEL,
+    CONF_OLLAMA_URL,
     CONF_ONLINE_API_KEY,
     CONF_ONLINE_BASE_URL,
     CONF_ONLINE_MODEL,
-    CONF_ONLINE_PROVIDER,
-    CONF_CONFIDENCE_AUTO,
-    CONF_CONFIDENCE_NOTIFY,
-    CONF_TTS_SERVICE,
-    CONF_TTS_TARGET,
-    CONF_TTS_LEVEL,
-    CONF_FRIGATE_ENABLED,
+    CONF_PRESENCE_FUSION,
     CONF_QWEATHER_API_KEY,
     CONF_SEARXNG_URL,
-    CONF_CLOUD_FALLBACK,
+    CONF_SHOWROOM_AREA_NAME,
+    CONF_SHOWROOM_BIZ_END,
+    CONF_SHOWROOM_BIZ_START,
+    CONF_SHOWROOM_EXCLUDED_SUBAREAS,
+    CONF_SHOWROOM_ZONE_MAP,
+    CONF_TTS_LEVEL,
+    CONF_TTS_SERVICE,
+    CONF_TTS_TARGET,
     CONF_VISION_ENABLED,
     CONF_VISION_ENGINE,
     CONF_VISION_MODEL,
-    CONF_MODE,
-    TTS_LEVEL_OFF,
-    DEFAULT_COOLDOWN,
     DEFAULT_ACTIVE_AI_MODE,
     DEFAULT_CONFIDENCE_AUTO,
     DEFAULT_CONFIDENCE_NOTIFY,
-    DEFAULT_SHOWROOM_BIZ_START,
-    DEFAULT_SHOWROOM_BIZ_END,
-    CONF_SHOWROOM_BIZ_START,
-    CONF_SHOWROOM_BIZ_END,
-    CONF_SHOWROOM_AREA_NAME,
-    CONF_SHOWROOM_EXCLUDED_SUBAREAS,
-    CONF_SHOWROOM_ZONE_MAP,
-    DEFAULT_SHOWROOM_AREA_NAME,
-    DEFAULT_SHOWROOM_EXCLUDED_SUBAREAS,
-    DEFAULT_SHOWROOM_ZONE_MAP,
-    CONF_PRESENCE_FUSION,
-    DEFAULT_PRESENCE_FUSION,
-    MODE_HOME,
+    DEFAULT_COOLDOWN,
     DEFAULT_ENGINE,
-    DEFAULT_OLLAMA_URL,
     DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_URL,
     DEFAULT_ONLINE_BASE_URL,
     DEFAULT_ONLINE_MODEL,
+    DEFAULT_PRESENCE_FUSION,
+    DEFAULT_SHOWROOM_AREA_NAME,
+    DEFAULT_SHOWROOM_BIZ_END,
+    DEFAULT_SHOWROOM_BIZ_START,
+    DEFAULT_SHOWROOM_EXCLUDED_SUBAREAS,
+    DEFAULT_SHOWROOM_ZONE_MAP,
     DOMAIN,
-    ENGINE_LOCAL,
     ENGINE_ONLINE,
-    ONLINE_PROVIDER_URLS,
-    ONLINE_MODELS_ALL,
-    LOCAL_MODELS_SUGGESTIONS,
+    MODE_HOME,
+    TTS_LEVEL_OFF,
 )
 from .addon_client import derive_addon_gateway_base_url
 from .security_channel_secrets import security_channel_secret_mapping_is_valid
 
-
-# 供应商下拉选项
-_PROVIDER_OPTIONS = [
-    {"value": "dashscope",   "label": "通义千问 (DashScope)"},
-    {"value": "deepseek",    "label": "DeepSeek"},
-    {"value": "siliconflow", "label": "SiliconFlow"},
-    {"value": "custom",      "label": "自定义（手动填写 API 地址）"},
-]
-
-# 云端模型下拉（支持 custom_value，用户可手动输入任意名称）
-_ONLINE_MODEL_SELECTOR = selector.SelectSelector(
-    selector.SelectSelectorConfig(
-        options=ONLINE_MODELS_ALL,
-        custom_value=True,
-        mode=selector.SelectSelectorMode.DROPDOWN,
-        sort=False,
-    )
-)
-
-# 本地模型下拉（支持 custom_value）
-_LOCAL_MODEL_SELECTOR = selector.SelectSelector(
-    selector.SelectSelectorConfig(
-        options=LOCAL_MODELS_SUGGESTIONS,
-        custom_value=True,
-        mode=selector.SelectSelectorMode.DROPDOWN,
-        sort=False,
-    )
-)
-
-# 引擎选择（单选列表）
-_ENGINE_SELECTOR = selector.SelectSelector(
-    selector.SelectSelectorConfig(
-        options=[
-            {"value": ENGINE_LOCAL,  "label": "本地 Ollama"},
-            {"value": ENGINE_ONLINE, "label": "云端 API（通义千问 / DeepSeek / 其他）"},
-        ],
-        mode=selector.SelectSelectorMode.LIST,
-    )
-)
-
-# 供应商下拉
-_PROVIDER_SELECTOR = selector.SelectSelector(
-    selector.SelectSelectorConfig(
-        options=_PROVIDER_OPTIONS,
-        mode=selector.SelectSelectorMode.DROPDOWN,
-    )
-)
-
-# P2修复：API Key 等敏感字段使用密码选择器，避免在 HA UI 中明文展示
+# Sensitive tokens use password input to avoid plaintext exposure in HA UI.
 _PASSWORD_SELECTOR = selector.TextSelector(
     selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
 )
 
-def _url_to_provider(url: str) -> str:
-    """将已保存的 base_url 反向映射回供应商 key，用于回显。"""
-    for prov, purl in ONLINE_PROVIDER_URLS.items():
-        if purl and purl == url:
-            return prov
-    return "custom"
 
-
-def _build_initial_entry_data(engine_data: dict) -> dict:
-    """Build a complete first-install config entry from engine connection data."""
-    data = dict(engine_data)
+def _build_initial_entry_data(connection_data: dict) -> dict:
+    """Build a complete first-install config entry with safe thin-host defaults."""
+    data = dict(connection_data)
+    data.setdefault(CONF_ENGINE, DEFAULT_ENGINE)
+    data.setdefault(CONF_OLLAMA_URL, DEFAULT_OLLAMA_URL)
+    data.setdefault(CONF_OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL)
+    data.setdefault(CONF_ONLINE_API_KEY, "")
+    data.setdefault(CONF_ONLINE_BASE_URL, DEFAULT_ONLINE_BASE_URL)
+    data.setdefault(CONF_ONLINE_MODEL, DEFAULT_ONLINE_MODEL)
     data.setdefault(CONF_ACTIVE_AI_MODE, DEFAULT_ACTIVE_AI_MODE)
     data.setdefault(CONF_CONFIDENCE_AUTO, DEFAULT_CONFIDENCE_AUTO)
     data.setdefault(CONF_CONFIDENCE_NOTIFY, DEFAULT_CONFIDENCE_NOTIFY)
@@ -168,109 +114,38 @@ def _suggest_addon_base_url(hass: HomeAssistant | None) -> str:
 
 
 class SmartAgentConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """First-install flow for choosing the engine and its connection settings."""
+    """Single-step first-install flow for connecting to the SmartAgent Add-on."""
 
     VERSION = 1
 
-    def __init__(self) -> None:
-        self._engine: str = DEFAULT_ENGINE
-        self._data: dict = {}
-
-    # ──────────────────────────────────────────────────────────
-    # Step 1: 选择引擎
-    # ──────────────────────────────────────────────────────────
     async def async_step_user(self, user_input: dict | None = None) -> FlowResult:
-        """Step 1: 选择 本地 Ollama 或 云端 API。"""
-        if user_input is not None:
-            self._engine = user_input[CONF_ENGINE]
-            if self._engine == ENGINE_LOCAL:
-                return await self.async_step_connect_local()
-            return await self.async_step_connect_online()
+        """Collect only the Add-on gateway URL and optional SA_AUTH_TOKEN."""
+        if self._async_current_entries():
+            return self.async_abort(reason="already_configured")
 
+        if user_input is not None:
+            addon_base_url = (user_input.get(CONF_ADDON_BASE_URL) or "").strip()
+            addon_auth_token = (user_input.get(CONF_ADDON_AUTH_TOKEN) or "").strip()
+            initial_data = _build_initial_entry_data({
+                CONF_ADDON_BASE_URL: addon_base_url,
+                CONF_ADDON_AUTH_TOKEN: addon_auth_token,
+            })
+            return self.async_create_entry(title="AI SmartAgent", data=initial_data)
+
+        addon_base_default = _suggest_addon_base_url(self.hass)
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema({
-                vol.Required(CONF_ENGINE, default=DEFAULT_ENGINE): _ENGINE_SELECTOR,
-            }),
-        )
-    # ──────────────────────────────────────────────────────────
-    # Step 2a: 本地 Ollama — IP 地址 + 模型
-    # ──────────────────────────────────────────────────────────
-    async def async_step_connect_local(self, user_input: dict | None = None) -> FlowResult:
-        """Step 2a: 填写 Ollama 服务 IP/URL 与模型名。"""
-        if user_input is not None:
-            self._data = _build_initial_entry_data({
-                CONF_ENGINE:           ENGINE_LOCAL,
-                CONF_OLLAMA_URL:       (user_input.get(CONF_OLLAMA_URL) or DEFAULT_OLLAMA_URL).strip(),
-                CONF_OLLAMA_MODEL:     (user_input.get(CONF_OLLAMA_MODEL) or DEFAULT_OLLAMA_MODEL).strip(),
-                CONF_ONLINE_API_KEY:   "",
-                CONF_ONLINE_BASE_URL:  DEFAULT_ONLINE_BASE_URL,
-                CONF_ONLINE_MODEL:     DEFAULT_ONLINE_MODEL,
-            })
-            return self.async_create_entry(title="AI SmartAgent", data=self._data)
-
-        return self.async_show_form(
-            step_id="connect_local",
-            data_schema=vol.Schema({
-                vol.Required(CONF_OLLAMA_URL,   default=DEFAULT_OLLAMA_URL):   str,
-                vol.Required(CONF_OLLAMA_MODEL, default=DEFAULT_OLLAMA_MODEL): _LOCAL_MODEL_SELECTOR,
+                vol.Optional(CONF_ADDON_BASE_URL, default=addon_base_default): str,
+                vol.Optional(CONF_ADDON_AUTH_TOKEN, default=""): _PASSWORD_SELECTOR,
             }),
         )
 
-    # ──────────────────────────────────────────────────────────
-    # Step 2b: 云端 API — 供应商 + Key + 模型
-    # ──────────────────────────────────────────────────────────
-    async def async_step_connect_online(self, user_input: dict | None = None) -> FlowResult:
-        """Step 2b: 选择供应商、填写 API Key 与模型。"""
-        errors: dict = {}
-
-        if user_input is not None:
-            key = (user_input.get(CONF_ONLINE_API_KEY) or "").strip()
-            provider = user_input.get(CONF_ONLINE_PROVIDER, "dashscope")
-
-            if not key:
-                errors["base"] = "invalid_api_key"
-            else:
-                if provider == "custom":
-                    base_url = (user_input.get(CONF_ONLINE_BASE_URL) or "").strip()
-                    if not base_url:
-                        errors["base"] = "invalid_base_url"
-                else:
-                    base_url = ONLINE_PROVIDER_URLS.get(provider, DEFAULT_ONLINE_BASE_URL)
-
-            if not errors:
-                self._data = _build_initial_entry_data({
-                    CONF_ENGINE:          ENGINE_ONLINE,
-                    CONF_OLLAMA_URL:      DEFAULT_OLLAMA_URL,
-                    CONF_OLLAMA_MODEL:    DEFAULT_OLLAMA_MODEL,
-                    CONF_ONLINE_API_KEY:  key,
-                    CONF_ONLINE_BASE_URL: base_url,
-                    CONF_ONLINE_MODEL:    (user_input.get(CONF_ONLINE_MODEL) or DEFAULT_ONLINE_MODEL).strip(),
-                })
-                return self.async_create_entry(title="AI SmartAgent", data=self._data)
-
-        # 回显上次输入（有错误时）
-        prev = user_input or {}
-        return self.async_show_form(
-            step_id="connect_online",
-            data_schema=vol.Schema({
-                vol.Required(CONF_ONLINE_PROVIDER,
-                             default=prev.get(CONF_ONLINE_PROVIDER, "dashscope")): _PROVIDER_SELECTOR,
-                vol.Required(CONF_ONLINE_API_KEY,
-                             default=prev.get(CONF_ONLINE_API_KEY, "")): _PASSWORD_SELECTOR,
-                vol.Required(CONF_ONLINE_MODEL,
-                             default=prev.get(CONF_ONLINE_MODEL, DEFAULT_ONLINE_MODEL)): _ONLINE_MODEL_SELECTOR,
-                # 仅在选择「自定义」时需要填写，其他供应商留空即可
-                vol.Optional(CONF_ONLINE_BASE_URL,
-                             default=prev.get(CONF_ONLINE_BASE_URL, "")): str,
-            }),
-            errors=errors,
-        )
     @staticmethod
     def async_get_options_flow(
         config_entry: config_entries.ConfigEntry,
     ) -> "SmartAgentOptionsFlowHandler":
-        """返回选项流。"""
+        """Return options flow handler."""
         return SmartAgentOptionsFlowHandler()
 
 
@@ -297,14 +172,14 @@ def _merge_options_entry_payload(
 
 
 class SmartAgentOptionsFlowHandler(config_entries.OptionsFlow):
-    """选项流：仅保留 HA 到 add-on 的连接参数。"""
+    """Options flow: maintain only the minimal HA -> Add-on connection settings."""
 
     def __init__(self) -> None:
-        """初始化选项流。"""
+        """Initialize options flow."""
         super().__init__()
 
     async def async_step_init(self, user_input: dict | None = None) -> FlowResult:
-        """HA 侧只维护连接 add-on 所需的最小配置。"""
+        """Edit the Add-on gateway URL, auth token, and legacy token cleanup switch."""
         d = _options_flow_combined_config(self)
         errors: dict = {}
 
@@ -340,10 +215,7 @@ class SmartAgentOptionsFlowHandler(config_entries.OptionsFlow):
                 or _suggest_addon_base_url(self.hass)
             )
         return vol.Schema({
-                vol.Optional(CONF_ADDON_BASE_URL,
-                             default=addon_base_default): str,
-                vol.Optional(CONF_ADDON_AUTH_TOKEN,
-                             default=d.get(CONF_ADDON_AUTH_TOKEN, "")): _PASSWORD_SELECTOR,
-                vol.Optional(CONF_CLEANUP_LEGACY_PAIR_TOKENS,
-                             default=d.get(CONF_CLEANUP_LEGACY_PAIR_TOKENS, False)): bool,
-            })
+            vol.Optional(CONF_ADDON_BASE_URL, default=addon_base_default): str,
+            vol.Optional(CONF_ADDON_AUTH_TOKEN, default=d.get(CONF_ADDON_AUTH_TOKEN, "")): _PASSWORD_SELECTOR,
+            vol.Optional(CONF_CLEANUP_LEGACY_PAIR_TOKENS, default=d.get(CONF_CLEANUP_LEGACY_PAIR_TOKENS, False)): bool,
+        })
