@@ -13,6 +13,33 @@ from typing import Any
 from .const import SOURCE_AUTOMATION, SOURCE_DASHBOARD, SOURCE_PHYSICAL
 from .presence_runtime import occupancy_cycle_outcome, schedule_arrival_baseline_sample
 from .sensor_event_filter import EnvironmentTelemetryFilter
+from .task_completion import spawn_observed_ha_task
+
+
+def _schedule_runtime_capability_persist(
+    owner: Any,
+    entity_id: str,
+    entity_device_info: Any,
+    state_obj: Any,
+    *,
+    logger: logging.Logger,
+) -> None:
+    create_task = getattr(owner.hass, "async_create_task", None)
+    if not callable(create_task):
+        return
+    coro = owner._persist_device_record(
+        entity_id,
+        entity_device_info,
+        state_obj=state_obj,
+    )
+    spawn_observed_ha_task(
+        create_task,
+        coro,
+        logger=logger,
+        operation="runtime_capability_persist",
+        name=f"smartagent_runtime_capability_{entity_id}",
+        system_log=getattr(owner, "_sys_log", None),
+    )
 
 
 def _is_physical_control_edge(attribution: dict, domain: str, before: str, after: str) -> bool:
@@ -177,27 +204,13 @@ def _dispatch_listener_state_changed(
         or old_features != new_features
     )
     if is_managed_entity and (not environment_telemetry_filtered or capability_or_availability_changed):
-        create_task = getattr(self.hass, "async_create_task", None)
-        if callable(create_task):
-            coro = self._persist_device_record(
-                entity_id,
-                entity_device_info,
-                state_obj=new,
-            )
-            try:
-                try:
-                    create_task(coro, f"smartagent_runtime_capability_{entity_id}")
-                except TypeError:
-                    logger.debug(
-                        "[Listeners] async_create_task rejected task name for %s; retrying unnamed",
-                        entity_id,
-                    )
-                    create_task(coro)
-            except Exception as exc:
-                close = getattr(coro, "close", None)
-                if callable(close):
-                    close()
-                logger.warning("[Listeners] runtime capability persistence failed for %s: %s", entity_id, exc)
+        _schedule_runtime_capability_persist(
+            self,
+            entity_id,
+            entity_device_info,
+            new,
+            logger=logger,
+        )
 
     if environment_telemetry_filtered:
         return

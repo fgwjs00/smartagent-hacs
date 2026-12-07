@@ -168,19 +168,38 @@ class LD2410MaintenanceMQTTBridge:
             topic = str(getattr(message, "topic", "") or "")
         except (UnicodeDecodeError, TypeError, ValueError, json.JSONDecodeError):
             return
+        try:
+            self._process_decoded_message(topic, payload)
+        except Exception as exc:
+            _LOGGER.warning(
+                "operation=ld2410_maintenance_bridge.handle_message exception_type=%s",
+                type(exc).__name__,
+            )
+
+    @staticmethod
+    def _is_capable_contract_version(value: Any) -> bool:
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, (int, float)):
+            return value >= 1
+        if isinstance(value, str):
+            stripped = value.strip().lstrip("+")
+            return stripped.isdigit() and int(stripped) >= 1
+        return False
+
+    def _process_decoded_message(self, topic: str, payload: Any) -> None:
         if topic == _DEVICE_INVENTORY_TOPIC:
             self._apply_device_inventory(payload)
             return
         snapshot = build_maintenance_snapshot(topic, payload, self._device_identifiers)
         if snapshot is None:
             match = _STATE_TOPIC_RE.fullmatch(topic)
-            if match is not None and isinstance(payload, dict):
-                contract = payload.get("maintenance_contract_version")
-                try:
-                    capable = not isinstance(contract, bool) and int(contract) >= 1
-                except (TypeError, ValueError):
-                    capable = False
-                if capable and not _IEEE_RE.fullmatch(match.group(1)):
-                    self._pending_states[match.group(1)] = payload
+            if (
+                match is not None
+                and isinstance(payload, dict)
+                and self._is_capable_contract_version(payload.get("maintenance_contract_version"))
+                and not _IEEE_RE.fullmatch(match.group(1))
+            ):
+                self._pending_states[match.group(1)] = payload
             return
         self._set_snapshot(snapshot)

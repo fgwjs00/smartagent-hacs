@@ -1145,7 +1145,7 @@ class SmartAgentCoordinator(
         for eid in [
             eid
             for eid, rec in self._device_priority_map.items()
-            if now > rec.get("guard_until", 0)
+            if now > (rec.get("guard_until") or 0)
             and not (
                 rec.get("priority") in {PRIORITY_AI_LOCKED, PRIORITY_AI_LEARNED}
                 and str(rec.get("occupancy_cycle_id") or "").strip()
@@ -1321,6 +1321,13 @@ class SmartAgentCoordinator(
         )
 
 
+    async def _async_room_lighting_periodic(self, now: Any) -> None:
+        from .room_lighting_runtime import reconcile_rooms
+        try:
+            await reconcile_rooms(self, now)
+        except Exception as exc:
+            self._report_background_task_failure("room_lighting_periodic", phase="result", error=exc)
+
     # ── 生命周期 ──────────────────────────────────────────────────────────────
 
     async def async_start_listeners(self) -> None:
@@ -1362,11 +1369,8 @@ class SmartAgentCoordinator(
             report_addon_sync_recovery(self, "settings_periodic_registration")
 
         from .room_lighting_runtime import reconcile_rooms
-        async def room_lighting_periodic(now):
-            await reconcile_rooms(self, now)
-
         self._listener_removers.append(async_track_time_interval(
-            self.hass, room_lighting_periodic, timedelta(seconds=300)))
+            self.hass, self._async_room_lighting_periodic, timedelta(seconds=300)))
         self._spawn_background_task(reconcile_rooms(self), "room_lighting_reconciliation")
 
         # Phase 10.0: 初始化虚拟在场推断引擎（device_info 此时已加载完成）
@@ -1395,14 +1399,13 @@ class SmartAgentCoordinator(
 
         try:
             async def _listener_entity_set_periodic_refresh(_now: Any) -> None:
-                await sync_listener_resources(self, reason="periodic_listener")
+                try:
+                    await sync_listener_resources(self, reason="periodic_listener")
+                except Exception as exc:
+                    report_addon_sync_failure(self, "listener_resources", type(exc).__name__)
 
             self._listener_removers.append(
-                async_track_time_interval(
-                    self.hass,
-                    _listener_entity_set_periodic_refresh,
-                    timedelta(seconds=60),
-                )
+                async_track_time_interval(self.hass, _listener_entity_set_periodic_refresh, timedelta(seconds=60))
             )
         except Exception as exc:
             report_addon_sync_failure(self, "listeners_periodic_registration", type(exc).__name__)

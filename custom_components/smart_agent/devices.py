@@ -1048,6 +1048,17 @@ class DevicesMixin:
         return False
 
     async def _async_ha_registry_area_changed(self, event: Any) -> None:
+        try:
+            await self._async_handle_ha_registry_event(event)
+        except Exception as exc:
+            _LOGGER.warning(
+                "[RegistrySync] operation=DevicesMixin._async_ha_registry_area_changed "
+                "event_type=%s exception_type=%s",
+                getattr(event, "event_type", ""),
+                type(exc).__name__,
+            )
+
+    async def _async_handle_ha_registry_event(self, event: Any) -> None:
         data = event.data
         if await self._async_handle_ha_entity_removed(event, data):
             return

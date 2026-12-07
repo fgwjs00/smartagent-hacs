@@ -20,6 +20,7 @@ from homeassistant.core import callback
 
 from .const import DEVICE_CONTROL_MODES
 from .sensor_event_filter import environment_sensor_kind
+from .task_completion import spawn_observed_ha_task
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -253,7 +254,13 @@ def reconcile_active_listener_states(
     def wake(now: Any) -> None:
         from .room_lighting_runtime import reconcile_rooms
         self._room_lighting_startup_cancel = None
-        self.hass.async_create_task(reconcile_rooms(self, now))
+        spawn_observed_ha_task(
+            self.hass.async_create_task,
+            reconcile_rooms(self, now),
+            logger=_LOGGER,
+            operation="room_lighting.startup_wake",
+            system_log=getattr(self, "_sys_log", None),
+        )
     self._room_lighting_startup_cancel = schedule(self.hass, 0.2, wake)
 
 

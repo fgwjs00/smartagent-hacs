@@ -673,6 +673,30 @@ class SmartAgentAuthLogoutView(HomeAssistantView):
             _mark_auth_token_revoked(hass, session_token)
         return self.json({"ok": True})
 
+def _record_ws_forward_error(state: list[Any], stage: str, evt_type: str, exc: Exception) -> None:
+    state[0] = int(state[0]) + 1
+    now_monotonic = time.monotonic()
+    if state[0] == 1 or now_monotonic - float(state[1]) >= 60:
+        state[1] = now_monotonic
+        _LOGGER.warning(
+            "[EventsWS] %s failed event_type=%s failures=%s error=%s",
+            stage,
+            evt_type,
+            state[0],
+            exc.__class__.__name__,
+        )
+
+
+def _guard_ws_event_listener(handler: Any, state: list[Any]):
+    async def _guarded(event: Any) -> None:
+        try:
+            await handler(event)
+        except Exception as exc:
+            _record_ws_forward_error(state, "forward", str(getattr(event, "event_type", "") or ""), exc)
+
+    return _guarded
+
+
 class SmartAgentEventsWSView(HomeAssistantView):
     """最小可用事件流端点（迁移期）。"""
 
@@ -718,8 +742,7 @@ class SmartAgentEventsWSView(HomeAssistantView):
         managed_event_entity_ids: set[str] = set()
         managed_event_sampling_contracts: dict[str, dict[str, Any]] = {}
         managed_event_entity_ids_updated_at = 0.0
-        forward_send_failures = 0
-        forward_send_last_warn = 0.0
+        forward_error_state: list[Any] = [0, 0.0]
         environment_event_filter = EnvironmentTelemetryFilter()
 
         def _refresh_managed_event_entity_ids() -> set[str]:
@@ -735,7 +758,7 @@ class SmartAgentEventsWSView(HomeAssistantView):
             if coord is not None:
                 try:
                     rows = _local_device_rows(coord, hass)
-                except RuntimeError as exc:
+                except Exception as exc:
                     _LOGGER.warning("[EventsWS] managed device read failed: %s", type(exc).__name__)
                     return managed_event_entity_ids
                 for row in rows:
@@ -768,7 +791,6 @@ class SmartAgentEventsWSView(HomeAssistantView):
                 return default
 
         async def _forward(event):
-            nonlocal forward_send_failures, forward_send_last_warn
             evt_type = getattr(event, "event_type", "")
             if evt_type not in forward_events:
                 return
@@ -848,18 +870,12 @@ class SmartAgentEventsWSView(HomeAssistantView):
             try:
                 await ws.send_json(payload)
             except Exception as exc:
-                forward_send_failures += 1
-                now_monotonic = time.monotonic()
-                if forward_send_failures == 1 or now_monotonic - forward_send_last_warn >= 60:
-                    forward_send_last_warn = now_monotonic
-                    _LOGGER.warning(
-                        "[EventsWS] send_json failed event_type=%s failures=%s error=%s",
-                        evt_type,
-                        forward_send_failures,
-                        exc.__class__.__name__,
-                    )
+                _record_ws_forward_error(forward_error_state, "send_json", evt_type, exc)
 
-        unsubscribers = [hass.bus.async_listen(evt, _forward) for evt in forward_events]
+        unsubscribers = [
+            hass.bus.async_listen(evt, _guard_ws_event_listener(_forward, forward_error_state))
+            for evt in forward_events
+        ]
 
         try:
             async for msg in ws:
@@ -2448,9 +2464,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator._ld2410_maintenance_bridge = maintenance_bridge
     entry.async_on_unload(maintenance_bridge.stop)
 
-    entry.async_create_background_task(
-        hass, coordinator.async_start_listeners(), "smart_agent_listeners"
-    )
+    coordinator._observe_background_task(
+        entry.async_create_background_task(hass, coordinator.async_start_listeners(), "smart_agent_listeners"),
+        "smart_agent_listeners")
 
     # ── 注册 HA 服务 ──────────────────────────────────────────────
 

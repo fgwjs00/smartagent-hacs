@@ -3,10 +3,14 @@
 from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime
+import logging
 from typing import Any
 from .action_execution_context import DelayedActionCallbacks, DelayedActionContext
 from .action_execution_diagnostics import action_failure_details, presence_refresh_failure
 from .const import MODE_SHOWROOM
+from .task_completion import attach_optional_task_observer
+
+_LOGGER = logging.getLogger(__name__)
 
 def _delayed_action_already_off(host: Any, action: DelayedActionContext) -> bool:
     batch, result = action.batch, action.result
@@ -154,7 +158,7 @@ def make_delayed_callback(
     def delayed(_now: datetime) -> None:
         coro = run_delayed_action(host, action, callbacks)
         try:
-            host.hass.async_create_task(coro)
+            task = host.hass.async_create_task(coro)
         except BaseException as exc:
             coro.close()
             if not isinstance(exc, Exception):
@@ -178,5 +182,12 @@ def make_delayed_callback(
                     action.batch, action.action_seq, refresh_exc,
                     operation="delayed_task_failure_receipt_refresh",
                 )
+            return
+        attach_optional_task_observer(
+            task,
+            logger=_LOGGER,
+            operation="delayed_action",
+            system_log=getattr(host, "_sys_log", None),
+        )
 
     return delayed

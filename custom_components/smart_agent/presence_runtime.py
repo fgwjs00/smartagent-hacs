@@ -1,6 +1,7 @@
 """Presence timing, cold-start reconciliation, and occupancy-cycle helpers."""
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import logging
 import time
@@ -74,9 +75,16 @@ async def async_restore_occupancy_cycles(owner: Any) -> None:
     owner._arrival_occupancy_cycle_store = store
     # Downtime is not continuous vacancy evidence. Boot reconciliation starts
     # a full hold from fresh current states, preserving the durable cycle ID.
+    stripped = False
     for cycle in owner._arrival_occupancy_cycles.values():
-        cycle.pop("vacant_candidate_at", None)
-        cycle.pop("vacant_member_windows", None)
+        if cycle.pop("vacant_candidate_at", None) is not None:
+            stripped = True
+        if cycle.pop("vacant_member_windows", None) is not None:
+            stripped = True
+    owner._arrival_occupancy_cycles_persisted_store = store
+    owner._arrival_occupancy_cycles_persisted = (
+        None if stripped else deepcopy(_serializable_occupancy_cycles(owner))
+    )
 
 
 def persist_occupancy_cycles(owner: Any) -> None:
@@ -85,13 +93,25 @@ def persist_occupancy_cycles(owner: Any) -> None:
     delay_save = getattr(store, "async_delay_save", None)
     if not callable(delay_save):
         return
+    current = _serializable_occupancy_cycles(owner)
+    if (
+        getattr(owner, "_arrival_occupancy_cycles_persisted_store", None) is store
+        and getattr(owner, "_arrival_occupancy_cycles_persisted", None) == current
+    ):
+        return
+
+    def _build_payload() -> dict[str, Any]:
+        snapshot = _serializable_occupancy_cycles(owner)
+        owner._arrival_occupancy_cycles_persisted_store = store
+        owner._arrival_occupancy_cycles_persisted = deepcopy(snapshot)
+        return {"cycles": snapshot}
+
     try:
-        delay_save(
-            lambda: {"cycles": _serializable_occupancy_cycles(owner)},
-            0,
-        )
+        delay_save(_build_payload, 0)
+        owner._arrival_occupancy_cycles_persisted_store = store
+        owner._arrival_occupancy_cycles_persisted = deepcopy(current)
     except Exception as exc:
-        _LOGGER.debug("[PresenceCycle] persistence schedule failed: %s", exc)
+        _LOGGER.warning("[PresenceCycle] persistence schedule failed: exception_type=%s", type(exc).__name__)
 
 
 def presence_cycle_allows_use(info: dict, *, leave: bool = False) -> bool:

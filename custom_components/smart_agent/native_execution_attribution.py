@@ -6,9 +6,11 @@ actual service context, including when a state event preceded the receipt.
 """
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
+_LOGGER = logging.getLogger(__name__)
 EVENT_NATIVE_EXECUTION = "smartagent_native_execution"
 
 
@@ -32,81 +34,104 @@ class NativeExecutionAttribution:
                 self.deferred.pop(context_id, None)
 
     async def observe(self, event: Any) -> None:
-        self._prune()
-        data = event.data
-        sender = str(getattr(getattr(event, "context", None), "user_id", None) or "")
-        transaction_id = str(data.get("transaction_id") or "")
-        if not sender or not transaction_id:
-            return
-        if data.get("phase") == "prepared":
-            self._order += 1
-            pending = self.pending[transaction_id] = {
-                "sender": sender, "intent": data.get("execution_intent"),
-                "prepared_at": time.time(),
-                "order": self._order,
-                "source": data.get("source"),
-                "expires": time.monotonic() + float(data.get("observation_seconds", 120)),
-                "entities": {row["entity_id"] for row in data.get("commands", [])},
-                "command_count": len(data.get("commands", [])), "received": set(),
-                "commands": data.get("commands", []), "not_sent": set(), "verified_states": {},
-                "entity_completed_order": {},
-                "lineage": data.get("lineage") or {},
+        try:
+            self._prune()
+            data = event.data
+            sender = str(getattr(getattr(event, "context", None), "user_id", None) or "")
+            transaction_id = str(data.get("transaction_id") or "")
+            if not sender or not transaction_id:
+                return
+            if data.get("phase") == "prepared":
+                await self._observe_prepared(data, sender, transaction_id)
+                return
+            self._observe_receipt(data, sender, transaction_id)
+        except Exception as exc:
+            _LOGGER.warning(
+                "operation=native_execution_attribution.observe exception_type=%s",
+                type(exc).__name__,
+            )
+
+    async def _observe_prepared(self, data: dict[str, Any], sender: str, transaction_id: str) -> None:
+        self._order += 1
+        commands = data.get("commands", [])
+        pending = self.pending[transaction_id] = {
+            "sender": sender, "intent": data.get("execution_intent"),
+            "prepared_at": time.time(), "order": self._order, "source": data.get("source"),
+            "expires": time.monotonic() + float(data.get("observation_seconds", 120)),
+            "entities": {row["entity_id"] for row in commands},
+            "command_count": len(commands), "received": set(), "commands": commands,
+            "not_sent": set(), "verified_states": {}, "entity_completed_order": {},
+            "lineage": data.get("lineage") or {},
+        }
+        # Register the pending sender before awaiting the HA user lookup;
+        # a state event can otherwise outrun this bookkeeping event.
+        user = await self.owner.hass.auth.async_get_user(sender)
+        pending["system_user"] = getattr(user, "system_generated", None)
+        if pending["system_user"] is True:
+            self.users.add(sender)
+        elif pending["system_user"] is False:
+            self._flush_human_observations(sender)
+
+    def _collect_deferred_events(self, context_id: str) -> list[Any]:
+        events = self.deferred.pop(context_id, [])
+        for deferred_id, deferred_rows in list(self.deferred.items()):
+            child_rows = [
+                item for item in deferred_rows
+                if getattr(getattr(item[1].data.get("new_state"), "context", None), "parent_id", None) == context_id
+            ]
+            if not child_rows:
+                continue
+            events.extend(child_rows)
+            remaining = [item for item in deferred_rows if item not in child_rows]
+            if remaining:
+                self.deferred[deferred_id] = remaining
+            else:
+                self.deferred.pop(deferred_id, None)
+        return events
+
+    def _apply_receipt_row(
+        self, pending: dict[str, Any], row: dict[str, Any], cache: dict[str, Any],
+        transaction_id: str, manual: bool,
+    ) -> None:
+        context_id = str((row.get("ha_context") or {}).get("id") or "")
+        if context_id or row.get("executed") is False:
+            pending["received"].add(row.get("action_seq", 0))
+        if row.get("executed") is False:
+            pending["not_sent"].add(row.get("action_seq", 0))
+            pending["entities"] = {
+                item["entity_id"] for index, item in enumerate(pending["commands"])
+                if index not in pending["not_sent"]
             }
-            # Register the pending sender before awaiting the HA user lookup;
-            # a state event can otherwise outrun this bookkeeping event.
-            user = await self.owner.hass.auth.async_get_user(sender)
-            pending["system_user"] = getattr(user, "system_generated", None)
-            if pending["system_user"] is True:
-                self.users.add(sender)
-            elif pending["system_user"] is False:
-                self._flush_human_observations(sender)
+        self._complete_entity(pending, row["entity_id"])
+        if not context_id:
             return
+        self._remember_verified_state(pending, row)
+        if cache.get(context_id, {}).get("transaction_id") == transaction_id:
+            return
+        cache[context_id] = {
+            "origin": "user_action" if manual else "smartagent",
+            "actor": "smartagent:manual" if manual else "smartagent:execution",
+            "context_id": context_id, "root_context_id": context_id,
+            "transaction_id": transaction_id, "native_execution": True,
+            "execution_transaction_id": transaction_id, "time": time.time(),
+        }
+        events = self._collect_deferred_events(context_id)
+        if manual:
+            # Replay only exactly correlated state events. A poll with no
+            # context is never promoted to a user gesture by timing alone.
+            for _, state_event, observed_at in events:
+                self._record_manual_observation(state_event, observed_at, params=row.get("data") or {})
+        else:
+            self._record_ai_observation(pending, row, transaction_id, context_id)
+
+    def _observe_receipt(self, data: dict[str, Any], sender: str, transaction_id: str) -> None:
         pending = self.pending.get(transaction_id)
         if data.get("phase") != "receipt" or pending is None or pending["sender"] != sender:
             return
         cache = self.owner._prune_manual_service_contexts()
         manual = pending["intent"] == "user_explicit"
         for row in data.get("results", []):
-            context = row.get("ha_context") or {}
-            context_id = str(context.get("id") or "")
-            if context_id or row.get("executed") is False:
-                pending["received"].add(row.get("action_seq", 0))
-            if row.get("executed") is False:
-                pending["not_sent"].add(row.get("action_seq", 0))
-                pending["entities"] = {item["entity_id"] for index, item in enumerate(pending["commands"])
-                                       if index not in pending["not_sent"]}
-            self._complete_entity(pending, row["entity_id"])
-            if not context_id:
-                continue
-            self._remember_verified_state(pending, row)
-            if cache.get(context_id, {}).get("transaction_id") == transaction_id:
-                continue
-            cache[context_id] = {
-                "origin": "user_action" if manual else "smartagent",
-                "actor": "smartagent:manual" if manual else "smartagent:execution",
-                "context_id": context_id, "root_context_id": context_id,
-                "transaction_id": transaction_id, "native_execution": True,
-                "execution_transaction_id": transaction_id,
-                "time": time.time(),
-            }
-            events = self.deferred.pop(context_id, [])
-            for deferred_id, deferred_rows in list(self.deferred.items()):
-                child_rows = [item for item in deferred_rows
-                              if getattr(item[1].data.get("new_state").context, "parent_id", None) == context_id]
-                if child_rows:
-                    events.extend(child_rows)
-                    remaining = [item for item in deferred_rows if item not in child_rows]
-                    if remaining:
-                        self.deferred[deferred_id] = remaining
-                    else:
-                        self.deferred.pop(deferred_id, None)
-            if manual:
-                # Replay only exactly correlated state events. A poll with no
-                # context is never promoted to a user gesture by timing alone.
-                for _, state_event, observed_at in events:
-                    self._record_manual_observation(state_event, observed_at, params=row.get("data") or {})
-            else:
-                self._record_ai_observation(pending, row, transaction_id, context_id)
+            self._apply_receipt_row(pending, row, cache, transaction_id, manual)
         # Keep unresolved, contextless updates as observations for the bounded
         # period; ending the HTTP request is not proof a slow device has stopped.
         pending["completed"] = len(pending["received"]) == pending["command_count"]

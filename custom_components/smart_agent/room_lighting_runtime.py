@@ -5,9 +5,14 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import logging
 from typing import Any
 from homeassistant.core import callback
 from homeassistant.helpers.event import async_call_later
+
+from .task_completion import spawn_observed_ha_task
+
+_LOGGER = logging.getLogger(__name__)
 
 
 MAX_CONCURRENT_ROOM_CHECKS = 4
@@ -179,6 +184,19 @@ async def _reconcile_room(
     return response
 
 
+def _seconds_until_deadline(due: datetime, now_local: datetime, reason: Any) -> float:
+    if due.tzinfo is None and now_local.tzinfo is not None:
+        due = due.replace(tzinfo=now_local.tzinfo)
+    elif due.tzinfo is not None and now_local.tzinfo is None:
+        now_local = now_local.replace(tzinfo=timezone.utc)
+    seconds = (due - now_local).total_seconds()
+    if seconds <= 0:
+        # An expired retry is ready now. Other stale deadlines (for example an
+        # unresolved vacancy candidate) keep the normal cadence, avoiding a spin.
+        return 0 if reason == "room_lighting_retry_wait" else 20
+    return seconds
+
+
 def schedule_room_check(owner: Any, response: dict, *, schedule: Any = None) -> None:
     if getattr(owner, "_room_lighting_stopping", False):
         return
@@ -197,17 +215,19 @@ def schedule_room_check(owner: Any, response: dict, *, schedule: Any = None) -> 
         previous()
     if not due:
         return
-    seconds = (due - owner._ha_local_now()).total_seconds()
-    if seconds <= 0:
-        # An expired retry is ready now. Other stale deadlines (for example an
-        # unresolved vacancy candidate) keep the normal cadence, avoiding a spin.
-        seconds = 0 if control.get("reason") == "room_lighting_retry_wait" else 20
+    seconds = _seconds_until_deadline(due, owner._ha_local_now(), control.get("reason"))
     handle = None
     @callback
     def wake(now: Any) -> None:
         if timers.get(space) is not handle:
             return
         timers.pop(space, None)
-        owner.hass.async_create_task(reconcile_rooms(owner, now, space_id=space))
+        spawn_observed_ha_task(
+            owner.hass.async_create_task,
+            reconcile_rooms(owner, now, space_id=space),
+            logger=_LOGGER,
+            operation="room_lighting.timer_wake",
+            system_log=getattr(owner, "_sys_log", None),
+        )
     handle = (schedule or async_call_later)(owner.hass, seconds, wake)
     timers[space] = handle

@@ -247,7 +247,10 @@ class SmartAgentUpdateEntity(UpdateEntity):
 
     async def _scheduled_check(self, _now: Any = None) -> None:
         """定期版本检查回调。"""
-        await self.async_check_for_update()
+        try:
+            await self.async_check_for_update()
+        except Exception as exc:
+            _LOGGER.warning("operation=update.scheduled_check exception_type=%s", type(exc).__name__)
 
     @staticmethod
     def _is_newer(latest: str, current: str) -> bool:
